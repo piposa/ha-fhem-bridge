@@ -1,0 +1,42 @@
+schema: 1
+key: ks300
+name: KS300 Wetterstation
+origin: default
+version: 2026-11-28T02:00:00Z-01
+match:
+- type: KS300
+- type: TSKS300
+default_role: weather
+roles:
+  weather:
+    name: KS300 Wetterstation
+    layout: weather
+    readings:
+      temperature:
+        mode: sensor
+        sensor_metadata:
+          device_class: temperature
+          state_class: measurement
+          unit_of_measurement: °C
+      humidity:
+        mode: sensor
+        sensor_metadata:
+          device_class: humidity
+          state_class: measurement
+          unit_of_measurement: '%'
+      wind:
+        mode: sensor
+        sensor_metadata:
+          device_class: wind_speed
+          state_class: measurement
+          unit_of_measurement: km/h
+      rain:
+        mode: sensor
+        sensor_metadata:
+          device_class: precipitation
+          state_class: total_increasing
+          unit_of_measurement: mm
+      state: diagnostic
+      israining: binary
+    remaining_readings: diagnostic
+items: []

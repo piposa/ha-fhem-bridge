@@ -10,6 +10,7 @@ from .const import DOMAIN
 from .device_config import add_entities
 from .entity_refresh import managed_entities
 from .entity import FhemEntity
+from .diagnostics import performance_snapshot
 from .profiles import finite_number
 from .reading_names import sensor_reading_name
 from .templates import METER_READINGS, meter_kind
@@ -24,7 +25,7 @@ OUTLET_CLASSES = {
 async def async_setup_entry(hass, entry, async_add_entities):
     """Create sensors from the server's allowed readings."""
     runtime = entry.runtime_data
-    async_add_entities([BridgeStatus(runtime)])
+    async_add_entities([BridgeStatus(runtime), BridgePerformance(runtime)])
     entities = []
     for device, profile in runtime.profiles.items():
         entities.append(FhemMetadata(runtime, device))
@@ -82,10 +83,48 @@ class BridgeStatus(SensorEntity):
             "reason": runtime.connection_error or runtime.disconnect_reason,
             "last_error": runtime.last_connection_error,
             "subscription_errors": {
-                runtime.profiles[device]["name"]: reason
+                runtime.profiles.get(device, {}).get("name", device): reason
                 for device, reason in runtime.subscription_errors.items()
             },
         }
+
+    async def async_added_to_hass(self):
+        listener = lambda _: self.async_write_ha_state()
+        listeners = self.runtime.listeners[self._attr_unique_id]
+        listeners.add(listener)
+        self.async_on_remove(lambda: listeners.discard(listener))
+
+
+class BridgePerformance(SensorEntity):
+    """A single optional performance entity, updated by the existing heartbeat."""
+
+    _unrecorded_attributes = frozenset({"ha", "fhem"})
+    _attr_name = "Leistungsdiagnose"
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_native_unit_of_measurement = "ms"
+    _attr_icon = "mdi:timer-outline"
+
+    def __init__(self, runtime):
+        self.runtime = runtime
+        self._attr_unique_id = f"bridge-performance:{runtime.entry.unique_id}"
+        self._attr_device_info = {"identifiers": {(DOMAIN, f"bridge-status:{runtime.entry.unique_id}")}}
+
+    @property
+    def available(self):
+        return self.runtime.connected and getattr(self.runtime.client, "performance", None) is not None
+
+    @property
+    def native_value(self):
+        performance = getattr(self.runtime.client, "performance", None)
+        if performance is None:
+            return None
+        return performance.latest("ping_rtt_ms")
+
+    @property
+    def extra_state_attributes(self):
+        return performance_snapshot(self.runtime.client)
 
     async def async_added_to_hass(self):
         listener = lambda _: self.async_write_ha_state()
@@ -118,7 +157,7 @@ class FhemReading(FhemEntity, SensorEntity):
                 self._attr_device_class, self._attr_native_unit_of_measurement = measurement
                 self._attr_state_class = SensorStateClass.MEASUREMENT
         profile = runtime.profiles[device]
-        self._has_esa_power_sentinel = profile["type"] == "ESA2000" and reading in {"actual", "max"}
+        self._has_esa_power_sentinel = profile["type"] in {"ESA2000", "TSESA"} and reading in {"actual", "max"}
         quantity = meter_kind(reading)
         self._outlet_measurement = (
             runtime.publications.resolved[device].get("layout") == "outlet"

@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 import logging
 from pathlib import Path
+from time import monotonic
 
 import voluptuous as vol
 import yaml
@@ -17,7 +18,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import area_registry as ar, label_registry as lr
 
 from .client import BridgeError
-from .const import DOMAIN, PANEL_PATH
+from .const import DOMAIN, PANEL_PATH, CONF_DEVICE_GROUPS
 from .config_flow import DeviceOptions, TECHNICAL_TYPES
 from .diagnostics import diagnostics
 from .device_config import CONF_LOGS, PERMISSIONS, device_subentries, settings, update_permissions
@@ -111,7 +112,7 @@ async def async_setup_panel(hass):
 @websocket_api.websocket_command({
     vol.Required("type"): "fhem_bridge/import",
     vol.Required("entry_id"): str,
-    vol.Required("op"): vol.In(("catalog", "areas", "commit", "devices", "group_preview", "group_commit")),
+    vol.Required("op"): vol.In(("catalog", "areas", "commit", "devices", "import_status", "group_preview", "group_commit")),
     vol.Optional("selected"): {str: vol.All([str], vol.Length(min=1))},
     vol.Optional("room_hints"): {str: [str]},
     vol.Optional("assignments"): {str: {vol.Required("area"): str, vol.Required("labels"): [str]}},
@@ -130,20 +131,37 @@ async def websocket_import(hass, connection, message):
         raise HomeAssistantError("FHEM Bridge not found")
     runtime = getattr(entry, "runtime_data", None)
     operation = message["op"]
-    if operation == "devices":
+    if operation in ("devices", "import_status"):
         registry = dr.async_get(hass)
         devices = {}
         keys = set(message.get("keys", ()))
-        if runtime and runtime.connected and settings(entry) == runtime.loaded_settings:
+        current = settings(entry)
+        if runtime and runtime.connected and current == runtime.loaded_settings:
             for sub in device_subentries(entry):
                 key = sub.data["key"]
                 if key not in keys:
                     continue
                 identifier = runtime.identifier(key)
                 device = registry.async_get_device_by_identifier((DOMAIN, identifier), entry.entry_id)
-                if device:
+                members = current.get(CONF_DEVICE_GROUPS, {}).get(key, {}).get("members", [key])
+                if device and (operation == "devices" or all(source in runtime.active for source in members)):
                     devices[key] = {"id": device.id, "identifier": identifier}
-        connection.send_result(message["id"], devices)
+        if operation == "import_status":
+            groups = current.get(CONF_DEVICE_GROUPS, {})
+            sources = {source for key in keys for source in groups.get(key, {}).get("members", [key])}
+            errors = getattr(runtime, "subscription_errors", {}) if runtime else {}
+            phase = getattr(runtime, "sync_phase", "waiting") if runtime else "waiting"
+            finish_import_timing(hass, entry, devices)
+            # Only local state/registries are read: polling never issues FHEM requests.
+            connection.send_result(message["id"], {
+                "devices": devices, "phase": phase,
+                "configured": len(keys), "ready": len(devices), "definitions": len(sources),
+                "active_definitions": len(sources & runtime.active) if runtime else 0,
+                "failed": {source: errors[source] for source in sources & errors.keys()},
+                "connection_error": (getattr(runtime, "connection_error", None) or getattr(runtime, "disconnect_reason", None)) if runtime else None,
+            })
+        else:
+            connection.send_result(message["id"], devices)
         return
     if runtime is None or not runtime.connected:
         raise HomeAssistantError("FHEM Bridge is offline")
@@ -222,9 +240,34 @@ async def websocket_import(hass, connection, message):
     if error := import_assignments(flow, rows, message.get("assignments", {})):
         connection.send_result(message["id"], {"error": error})
         return
+    started = monotonic()
     if flow.write_selection() is None:
         raise HomeAssistantError("The import selection changed. Refresh the selection.")
+    if getattr(runtime, "performance", None):
+        hass.data.setdefault("fhem_bridge_import_timing", {})[entry.entry_id] = {
+            "started": started, "keys": frozenset(item["key"] for item in imported),
+        }
+        if runtime.diagnostic_log:
+            runtime.diagnostic_log.offer("import_started", slow=True, bridge=entry.entry_id,
+                                         groups=len(imported), definitions=len(used))
     connection.send_result(message["id"], {"devices": imported})
+
+
+def finish_import_timing(hass, entry, ready):
+    """Measure save-to-confirmed-readiness across a hub reload; no FHEM I/O."""
+    pending = getattr(hass, "data", {}).get("fhem_bridge_import_timing", {})
+    timing = pending.get(entry.entry_id)
+    if timing is None or not timing["keys"].issubset(ready):
+        return
+    pending.pop(entry.entry_id, None)
+    elapsed = (monotonic() - timing["started"]) * 1000
+    runtime = entry.runtime_data
+    if runtime.performance:
+        runtime.performance.add("import_ms", elapsed)
+    if runtime.diagnostic_log:
+        runtime.diagnostic_log.offer("import_complete", slow=elapsed >= 5000,
+                                     bridge=entry.entry_id, session=runtime.client.session_id,
+                                     groups=len(timing["keys"]), duration_ms=round(elapsed, 3))
 
 
 def import_assignments(flow, rows, assignments, *, preserve=False):

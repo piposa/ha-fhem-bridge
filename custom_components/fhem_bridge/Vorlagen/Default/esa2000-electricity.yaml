@@ -2,9 +2,18 @@ schema: 1
 key: esa2000-electricity
 name: ESA2000 und ESA1000 Strom
 origin: default
-version: 2026-11-16T16:14:00Z-01
+version: 2026-11-28T02:00:00Z-01
 match:
 - type: ESA2000
+  models:
+  - esa2000-led
+  - esa2000-wz
+  - esa2000-s0
+  - esa1000wz-ir
+  - esa1000wz-s0
+  - esa1000wz-led
+  - ESAx000WZ
+- type: TSESA
   models:
   - esa2000-led
   - esa2000-wz

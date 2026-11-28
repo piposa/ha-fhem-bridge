@@ -2,9 +2,12 @@ schema: 1
 key: esa1000gas-raw
 name: ESA1000GAS Rohwerte
 origin: default
-version: 2026-11-16T16:14:00Z-01
+version: 2026-11-28T02:00:00Z-01
 match:
 - type: ESA2000
+  models:
+  - esa1000gas
+- type: TSESA
   models:
   - esa1000gas
 default_role: meter

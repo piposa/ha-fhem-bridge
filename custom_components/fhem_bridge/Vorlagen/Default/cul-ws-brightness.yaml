@@ -2,9 +2,12 @@ schema: 1
 key: cul-ws-brightness
 name: CUL_WS Helligkeitssensor
 origin: default
-version: 2026-11-16T16:00:00Z-01
+version: 2026-11-28T02:00:00Z-01
 match:
 - type: CUL_WS
+  models:
+  - Brightness
+- type: TSCUL_WS
   models:
   - Brightness
 default_role: illuminance

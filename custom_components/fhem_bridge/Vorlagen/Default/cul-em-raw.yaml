@@ -2,9 +2,10 @@ schema: 1
 key: cul-em-raw
 name: CUL_EM Zähler ohne Modellkennung
 origin: default
-version: 2026-11-16T16:14:00Z-01
+version: 2026-11-28T02:00:00Z-01
 match:
 - type: CUL_EM
+- type: TSCUL_EM
 default_role: meter
 roles:
   meter:
@@ -14,5 +15,6 @@ roles:
     readings:
       total: sensor
       current: sensor
+      last5Min: sensor
       peak: diagnostic
 items: []

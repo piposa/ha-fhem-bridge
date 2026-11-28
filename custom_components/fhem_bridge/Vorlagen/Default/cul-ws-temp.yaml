@@ -2,9 +2,12 @@ schema: 1
 key: cul-ws-temp
 name: CUL_WS Temperatursender
 origin: default
-version: 2026-11-16T16:00:00Z-01
+version: 2026-11-28T02:00:00Z-01
 match:
 - type: CUL_WS
+  models:
+  - Temp
+- type: TSCUL_WS
   models:
   - Temp
 default_role: temperature

@@ -7,7 +7,10 @@ use feature qw(bitwise);
 use Digest::SHA qw(sha256_hex);
 use Encode qw(decode encode FB_CROAK);
 use File::Temp ();
-use Fcntl qw(O_WRONLY O_CREAT O_EXCL);
+use Fcntl qw(O_WRONLY O_CREAT O_EXCL O_APPEND O_NOFOLLOW F_GETFL F_SETFL O_NONBLOCK);
+use File::Spec ();
+use IO::Handle ();
+use POSIX ();
 use Errno qw(EAGAIN EWOULDBLOCK EINTR);
 use IO::Socket::INET;
 use IO::Socket::SSL qw(SSL_WANT_READ SSL_WANT_WRITE SSL_VERIFY_NONE $SSL_ERROR);
@@ -21,7 +24,7 @@ use Time::HiRes qw(gettimeofday clock_gettime CLOCK_MONOTONIC);
 our ($readingFnAttributes, @structChangeHist, %defs, %attr, %modules, %selectlist, %logInform, $init_done, $unicodeEncoding);
 
 use constant {
-    HAB_MODULE_VERSION => '0.9.44',
+    HAB_MODULE_VERSION => '0.9.47',
     HAB_FRAME_LIMIT => 65536,
     HAB_QUEUE_LIMIT => 262144,
     HAB_IO_BUDGET   => 8192,
@@ -34,6 +37,7 @@ use constant {
 
 my $hab_json = JSON::PP->new->utf8->max_depth(12)->max_size(HAB_FRAME_LIMIT);
 my $hab_has_devel_size;
+our %HABridge_DiagnosticWriters;
 
 {
     package HABridge::Socket;
@@ -56,14 +60,15 @@ sub HABridge_Initialize {
     $module->{NotifyFn} = 'HABridge_Notify';
     $module->{AttrFn} = 'HABridge_Attr';
     $module->{GetFn} = 'HABridge_Get';
-    $module->{AttrList} = join(' ', 'allowConfigSave:0,1 disable:0,1 memoryDiagnostics bridgeDiagnostics:0,1', $readingFnAttributes // '');
+    $module->{AttrList} = join(' ', 'allowConfigSave:0,1 disable:0,1 memoryDiagnostics bridgeDiagnostics:0,1 bridgeDiagnosticLog:off,slow,all', $readingFnAttributes // '');
     for my $bridge (values %defs) {
         next unless ($bridge->{TYPE} // '') eq 'HABridge';
         $bridge->{MODULE_VERSION} = HAB_MODULE_VERSION;
         HABridge_RemoveLegacyMemoryReadings($bridge);
         my $state = $bridge->{helper}{hab} or next;
         delete $state->{memory_baseline};
-        $state->{diagnostics} = AttrVal($bridge->{NAME}, 'bridgeDiagnostics', 0);
+        $state->{log_mode} //= AttrVal($bridge->{NAME}, 'bridgeDiagnosticLog', 'off');
+        $state->{diagnostics} = AttrVal($bridge->{NAME}, 'bridgeDiagnostics', 0) || $state->{log_mode} ne 'off';
         HABridge_RegisterListener($bridge, $state, $state->{listener}) if $state->{listener};
         if (my $client = $state->{client}) {
             # FHEM reload keeps the existing sockets and their callback references.
@@ -81,6 +86,8 @@ sub HABridge_Initialize {
         my $status = $bridge->{READINGS}{state}{VAL} // '';
         $state->{status} //= $status if $status =~ /\A(?:online|offline|error|disabled)\z/;
         HABridge_DiagnosticTimer($bridge, AttrVal($bridge->{NAME}, 'memoryDiagnostics', 0));
+        HABridge_PerformanceTimer($bridge);
+        HABridge_LogStart($bridge);
     }
 }
 
@@ -117,13 +124,16 @@ sub HABridge_Define {
         tls => $tls, ha_ip => $ha_ip, token => $token, server_id => $server_id,
         revision => 1, stream_number => 0, disabled => $disabled,
         epoch => sprintf('%d:%.6f', $$, scalar gettimeofday()),
-        diagnostics => AttrVal($bridge->{NAME}, 'bridgeDiagnostics', 0),
+        diagnostics => AttrVal($bridge->{NAME}, 'bridgeDiagnostics', 0) || AttrVal($bridge->{NAME}, 'bridgeDiagnosticLog', 'off') ne 'off',
+        log_mode => AttrVal($bridge->{NAME}, 'bridgeDiagnosticLog', 'off'),
         listener_key => $key, port => $port,
     };
     HABridge_RegisterListener($bridge, $state, $listener) if $listener;
     $bridge->{TLS_FINGERPRINT} = $fingerprint;
     HABridge_TransportStatus($bridge, $disabled);
     HABridge_DiagnosticTimer($bridge, AttrVal($bridge->{NAME}, 'memoryDiagnostics', 0));
+    HABridge_PerformanceTimer($bridge);
+    HABridge_LogStart($bridge);
     return undef;
 }
 
@@ -170,15 +180,42 @@ sub HABridge_Attr {
     if ($action eq 'del' && !defined $attribute) {
         my $error = HABridge_Attr('del', $name, 'disable');
         return $error if $error;
+        HABridge_Attr('del', $name, 'bridgeDiagnosticLog');
         HABridge_Attr('del', $name, 'bridgeDiagnostics');
         return HABridge_Attr('del', $name, 'memoryDiagnostics');
     }
+    if ($attribute eq 'bridgeDiagnosticLog') {
+        $value = 'off' if $action eq 'del';
+        return 'bridgeDiagnosticLog must be off, slow or all' unless defined($value) && $value =~ /\A(?:off|slow|all)\z/;
+        my $bridge = $defs{$name};
+        my $state = $bridge->{helper}{hab} or return;
+        $state->{log_mode} = $value;
+        $state->{diagnostics} = AttrVal($name, 'bridgeDiagnostics', 0) || $value ne 'off';
+        if ($value eq 'off') { HABridge_LogStop($bridge); }
+        else {
+            my $writer = $state->{log_writer};
+            if ($writer && !$writer->{write}) {
+                my $pid = $writer->{pid};
+                return 'Previous diagnostic writer still stopping' if $pid && waitpid($pid, POSIX::WNOHANG()) == 0;
+                delete $state->{log_writer};
+            }
+            HABridge_LogStart($bridge);
+            $state->{log_until} = clock_gettime(CLOCK_MONOTONIC) + 1800 if $value eq 'all';
+        }
+        HABridge_PerformanceTimer($bridge);
+        return undef;
+    }
     if ($attribute eq 'bridgeDiagnostics') {
+        $value = 0 if $action eq 'del';
         return 'bridgeDiagnostics must be 0 or 1' unless defined($value) && $value =~ /\A[01]\z/;
-        my $state = $defs{$name}{helper}{hab};
+        my $bridge = $defs{$name};
+        my $state = $bridge->{helper}{hab};
         if ($state) {
             delete @$state{qw(traffic output_high_water)} if $value && !$state->{diagnostics};
-            $state->{diagnostics} = $value;
+            $state->{diagnostics} = $value || ($state->{log_mode} // 'off') ne 'off';
+            HABridge_PerformanceReset($bridge);
+            delete @{$state->{client}}{qw(queue_samples queue_sample_at)} if $state->{client};
+            HABridge_PerformanceTimer($defs{$name});
         }
         return undef;
     }
@@ -209,8 +246,17 @@ sub HABridge_Attr {
 
 sub HABridge_Get {
     my ($bridge, undef, $command, @args) = @_;
-    return 'Unknown argument ' . ($command // '?') . ', choose one of memory:noArg traffic:noArg'
-        unless defined($command) && $command =~ /\A(?:memory|traffic)\z/ && !@args;
+    return 'Unknown argument ' . ($command // '?') . ', choose one of memory:noArg traffic:noArg latency:noArg latencyReset:noArg'
+        unless defined($command) && $command =~ /\A(?:memory|traffic|latency|latencyReset)\z/ && !@args;
+    if ($command eq 'latencyReset') {
+        my $state = $bridge->{helper}{hab};
+        HABridge_PerformanceReset($bridge);
+        HABridge_PerformanceTimer($bridge);
+        return 'Diagnostic statistics reset; files unchanged';
+    }
+    if ($command eq 'latency') {
+        return JSON::PP->new->canonical->pretty->encode(HABridge_PerformanceSnapshot($bridge->{helper}{hab}));
+    }
     if ($command eq 'traffic') {
         my $state = $bridge->{helper}{hab};
         my $stats = $state->{traffic} // {};
@@ -220,6 +266,348 @@ sub HABridge_Get {
     }
     my $sample = HABridge_MemoryTrend($bridge);
     return join("\n", map { "$_=$sample->{$_}" } sort keys %$sample);
+}
+
+# All recording is O(1), with at most 32 metrics and 60 five-second slots each.
+# No payload, reading or per-device histories are retained.
+# Diagnostic file I/O is isolated in a separate exec'ed Perl process.
+# The parent owns at most 256 KiB of JSONL and only performs nonblocking pipe I/O.
+sub HABridge_LogStart {
+    my ($bridge) = @_;
+    my $state = $bridge->{helper}{hab} or return;
+    my $mode = $state->{log_mode} // 'off';
+    return if $mode eq 'off';
+    if (my $old = $state->{log_writer}) {
+        return if $old->{write} || $old->{error};
+        return;
+    }
+    my $path = File::Spec->catfile(AttrVal('global', 'modpath', '.'), 'log',
+        'HABridge-' . ($bridge->{NAME} =~ s/[^A-Za-z0-9_.-]/_/gr) . '-' . ($state->{port} // 0) . '.jsonl');
+    if (my $old = $HABridge_DiagnosticWriters{$path}) {
+        if (waitpid($old->{pid}, POSIX::WNOHANG()) == 0) {
+            $state->{log_writer} = {error => 'Previous diagnostic writer still stopping', path => $path, dropped => 0};
+            return;
+        }
+        delete $HABridge_DiagnosticWriters{$path};
+    }
+    my ($input, $output, $status_in, $status_out);
+    if (!pipe($input, $output) || !pipe($status_in, $status_out)) {
+        $state->{log_writer} = {error => "diagnostic pipe: $!", dropped => 0};
+        return;
+    }
+    my $pid = fork();
+    if (!defined $pid) {
+        $state->{log_writer} = {error => "diagnostic fork: $!", dropped => 0};
+        return;
+    }
+    if (!$pid) {
+        POSIX::dup2(fileno($input), 0);
+        POSIX::dup2(fileno($status_out), 1);
+        # Raw descriptor close avoids TLS shutdown/destructors in this child.
+        my $dir;
+        if (opendir($dir, '/proc/self/fd') || opendir($dir, '/dev/fd')) {
+            my @fds = grep { /\A\d+\z/ && $_ > 2 } readdir($dir);
+            closedir($dir);
+            POSIX::close($_) for @fds;
+        } else {
+            POSIX::_exit(71);
+        }
+        exec {$^X} $^X, '-e', HABridge_WriterProgram(), $path or POSIX::_exit(72);
+    }
+    close $input; close $status_out;
+    my $flags = fcntl($output, F_GETFL, 0);
+    my $read_flags = fcntl($status_in, F_GETFL, 0);
+    if (!defined($flags) || !defined($read_flags) ||
+            !fcntl($output, F_SETFL, $flags | O_NONBLOCK) || !fcntl($status_in, F_SETFL, $read_flags | O_NONBLOCK)) {
+        close $output; close $status_in;
+        $state->{log_writer} = {pid => $pid, error => "diagnostic nonblocking pipe: $!", dropped => 0};
+        HABridge_LogReap($state->{log_writer});
+        return;
+    }
+    $state->{log_writer} = {pid => $pid, write => $output, read => $status_in,
+        buffer => '', feedback => '', dropped => 0, written => 0, path => $path};
+    $HABridge_DiagnosticWriters{$path} = $state->{log_writer};
+    $state->{log_until} = clock_gettime(CLOCK_MONOTONIC) + 1800 if $mode eq 'all';
+    RemoveInternalTimer($bridge, 'HABridge_LogFlush');
+    InternalTimer(gettimeofday() + 0.2, 'HABridge_LogFlush', $bridge, 0);
+}
+
+sub HABridge_LogOffer {
+    my ($bridge, $kind, $slow, %fields) = @_;
+    my $state = $bridge->{helper}{hab} or return;
+    my $mode = $state->{log_mode} // 'off';
+    if ($mode eq 'all' && clock_gettime(CLOCK_MONOTONIC) >= ($state->{log_until} // 0)) {
+        $state->{log_mode} = $mode = 'slow';
+    }
+    return if $mode eq 'off' || ($mode eq 'slow' && !$slow);
+    my $writer = $state->{log_writer} or return;
+    if (!$writer->{write} || $writer->{error}) { ++$writer->{dropped}; return; }
+    my $line = $hab_json->encode({time => scalar gettimeofday(), side => 'fhem', bridge => $bridge->{NAME},
+        session => ($state->{client} // {})->{session_id} // $state->{epoch}, kind => $kind, %fields}) . "\n";
+    if (length($line) > 2048 || length($writer->{buffer}) + length($line) > 262144) {
+        ++$writer->{dropped};
+        return;
+    }
+    $writer->{buffer} .= $line;
+}
+
+sub HABridge_LogGap {
+    my ($writer) = @_;
+    my $lost = ($writer->{dropped} // 0) - ($writer->{reported_dropped} // 0);
+    return unless $lost > 0;
+    my $line = $hab_json->encode({time => scalar gettimeofday(), side => 'fhem',
+        kind => 'diagnostic_gap', lost_records => $lost, total_dropped => $writer->{dropped}}) . "\n";
+    return if length($writer->{buffer}) + length($line) > 262144;
+    $writer->{buffer} .= $line;
+    $writer->{reported_dropped} = $writer->{dropped};
+}
+
+sub HABridge_LogFlush {
+    my ($bridge) = @_;
+    my $state = $bridge->{helper}{hab} or return;
+    my $writer = $state->{log_writer} or return;
+    return if $writer->{error};
+    my $error;
+    if ($writer->{read}) {
+        my $count = sysread($writer->{read}, my $bytes, 4096);
+        if (defined($count) && $count) {
+            $writer->{feedback} .= $bytes;
+            if (length($writer->{feedback}) > 8192) { $error = 'diagnostic writer invalid feedback'; }
+            while ($writer->{feedback} =~ s/\A([^\n]*)\n//) {
+                my $reply = eval { JSON::PP->new->decode($1) };
+                next unless ref($reply) eq 'HASH';
+                $error = $reply->{error} if defined $reply->{error};
+                $writer->{written} = $reply->{written} if defined($reply->{written}) && $reply->{written} =~ /\A\d+\z/;
+            }
+        } elsif (defined($count)) { $error = 'diagnostic writer closed'; }
+        elsif ($! != EAGAIN && $! != EWOULDBLOCK && $! != EINTR) { $error = "diagnostic feedback: $!"; }
+    }
+    if (!$error && length($writer->{buffer}) && $writer->{write}) {
+        local $SIG{PIPE} = 'IGNORE';
+        my $count = syswrite($writer->{write}, $writer->{buffer}, 8192);
+        if (defined $count) { substr($writer->{buffer}, 0, $count, ''); }
+        elsif ($! != EAGAIN && $! != EWOULDBLOCK && $! != EINTR) { $error = "diagnostic write pipe: $!"; }
+    }
+    if ($error) {
+        $writer->{error} = $error;
+        $writer->{dropped} += ($writer->{buffer} =~ tr/\n/\n/);
+        $writer->{buffer} = '';
+        close(delete $writer->{write}) if $writer->{write};
+        close(delete $writer->{read}) if $writer->{read};
+        HABridge_LogStop($bridge);
+        return;
+    }
+    HABridge_LogGap($writer);
+    InternalTimer(gettimeofday() + (length($writer->{buffer}) ? 0.2 : 1), 'HABridge_LogFlush', $bridge, 0);
+}
+
+sub HABridge_LogStop {
+    my ($bridge) = @_;
+    RemoveInternalTimer($bridge, 'HABridge_LogFlush');
+    my $writer = $bridge->{helper}{hab}{log_writer} or return;
+    $writer->{dropped} += (($writer->{buffer} // '') =~ tr/\n/\n/);
+    $writer->{buffer} = '';
+    close(delete $writer->{write}) if $writer->{write};
+    close(delete $writer->{read}) if $writer->{read};
+    # Never wait for disk I/O or a child exit on the FHEM main loop.
+    RemoveInternalTimer($writer, 'HABridge_LogReap');
+    HABridge_LogReap($writer) if $writer->{pid};
+}
+
+sub HABridge_LogReap {
+    my ($writer) = @_;
+    if (waitpid($writer->{pid}, POSIX::WNOHANG()) == 0) {
+        InternalTimer(gettimeofday() + 1, 'HABridge_LogReap', $writer, 0);
+    } elsif (defined($writer->{path}) && ($HABridge_DiagnosticWriters{$writer->{path}} // 0) == $writer) {
+        delete $HABridge_DiagnosticWriters{$writer->{path}};
+    }
+}
+
+sub HABridge_WriterProgram {
+    return <<'HABRIDGE_WRITER';
+use strict;
+use warnings;
+use Fcntl qw(O_WRONLY O_CREAT O_APPEND O_NOFOLLOW F_GETFL F_SETFL O_NONBLOCK);
+use IO::Handle ();
+use JSON::PP ();
+use POSIX ();
+sub HABridge_WriterMain {
+    my ($path) = @_;
+    my ($stream, $written, $size) = (undef, 0, 0);
+    my $flags = fcntl(STDOUT, F_GETFL, 0);
+    fcntl(STDOUT, F_SETFL, $flags | O_NONBLOCK) if defined $flags;
+    local $SIG{PIPE} = 'IGNORE';
+    my $status = sub { syswrite(STDOUT, JSON::PP->new->encode($_[0]) . "\n"); };
+    my $open = sub {
+        sysopen($stream, $path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600) or die "open: $!";
+        binmode($stream);
+        $size = -s $stream;
+    };
+    eval {
+        $open->();
+        my $buffer = '';
+        while (1) {
+            my $count = sysread(STDIN, my $bytes, 8192);
+            die "read diagnostic pipe: $!" unless defined $count;
+            last unless $count;
+            $buffer .= $bytes;
+            die 'oversized diagnostic record' if length($buffer) > 10240;
+            while ($buffer =~ s/\A([^\n]*)\n//) {
+                my $line = $1 . "\n";
+                die 'oversized diagnostic record' if length($line) > 2048;
+                if ($size + length($line) > 4 * 1024 * 1024) {
+                    close($stream) or die "close: $!";
+                    for (reverse 1..3) {
+                        my $old = $_ == 1 ? $path : $path . '.' . ($_ - 1);
+                        rename($old, "$path.$_") or die "rotate: $!" if -e $old;
+                    }
+                    $open->();
+                }
+                print {$stream} $line or die "write: $!";
+                $size += length($line); ++$written;
+            }
+            $stream->flush() or die "flush: $!";
+            $status->({written => $written});
+        }
+        close($stream) or die "close: $!";
+    };
+    my $error = $@;
+    $status->({error => substr($error, 0, 250), written => $written}) if $error;
+    POSIX::_exit($error ? 1 : 0);
+}
+HABridge_WriterMain($ARGV[0]);
+HABRIDGE_WRITER
+}
+
+sub HABridge_PerformanceReset {
+    my ($bridge) = @_;
+    my $state = $bridge->{helper}{hab} or return;
+    delete @$state{qw(performance performance_started performance_started_at ha_latency ha_latency_at ha_started_at last_slow log_traffic)};
+    delete @{$bridge->{READINGS}}{grep { /\Alatency(?:_|StartedAt)/ } keys %{$bridge->{READINGS}}} if $bridge->{READINGS};
+}
+
+sub HABridge_PerformanceRecord {
+    my ($state, $key, $value) = @_;
+    return unless $state && $state->{diagnostics};
+    my $all = $state->{performance} //= {};
+    return if !exists($all->{$key}) && keys(%$all) >= 32;
+    $state->{performance_started} //= clock_gettime(CLOCK_MONOTONIC);
+    $state->{performance_started_at} //= scalar gettimeofday();
+    my $item = $all->{$key} //= {count => 0, total => 0, minimum => $value, maximum => $value, slow_count => 0};
+    ++$item->{count}; $item->{total} += $value;
+    $item->{minimum} = $value if $value < $item->{minimum};
+    if (!defined($item->{maximum_at}) || $value > $item->{maximum}) {
+        $item->{maximum} = $value; $item->{maximum_at} = scalar gettimeofday();
+    }
+    $item->{latest} = $value;
+    my $threshold = $key =~ /loop_delay|output_queue/ ? 100 : 50;
+    if ($key =~ /_ms\z/ && $value >= $threshold) {
+        ++$item->{slow_count};
+        $state->{last_slow} = {time => scalar gettimeofday(), metric => $key, duration_ms => $value};
+    }
+}
+
+sub HABridge_Timestamp {
+    my ($epoch) = @_;
+    return undef unless defined $epoch;
+    my $seconds = int($epoch);
+    my $milliseconds = int(($epoch - $seconds) * 1000 + 0.5);
+    if ($milliseconds >= 1000) { ++$seconds; $milliseconds = 0; }
+    my @local = localtime($seconds);
+    return POSIX::strftime('%Y-%m-%dT%H:%M:%S', @local) . sprintf('.%03d', $milliseconds)
+        . POSIX::strftime('%z', @local);
+}
+
+sub HABridge_PerformanceSnapshot {
+    my ($state) = @_;
+    my $writer = ($state // {})->{log_writer} // {};
+    my $file = {mode => $state->{log_mode} // 'off', path => $writer->{path},
+        queued_bytes => length($writer->{buffer} // ''), dropped_records => $writer->{dropped} // 0,
+        written_records => $writer->{written} // 0, error => $writer->{error}};
+    return {enabled => JSON::PP::false, file_log => $file} unless $state && $state->{diagnostics};
+    my $now = clock_gettime(CLOCK_MONOTONIC);
+    my (%metrics, %counters);
+    for my $key (keys %{$state->{performance} // {}}) {
+        my $item = $state->{performance}{$key};
+        if ($key !~ /_ms\z/) {
+            $counters{$key} = 0 + sprintf('%.3f', $item->{total});
+            next;
+        }
+        $metrics{$key} = {map { $_ => 0 + sprintf('%.3f', $item->{$_}) }
+            qw(count total minimum maximum latest slow_count)};
+        $metrics{$key}{unit} = 'ms';
+        $metrics{$key}{maximum_at} = HABridge_Timestamp($item->{maximum_at});
+        $metrics{$key}{average} = 0 + sprintf('%.3f', $item->{total} / $item->{count});
+    }
+    my $client = $state->{client} // {};
+    my $span = $now - ($state->{performance_started} // $now);
+    my %rates = map { $_ => $span > 0 ? 0 + sprintf('%.3f', ($counters{$_} // 0) / $span) : 0 }
+        qw(rx_bytes tx_bytes rx_frames tx_frames);
+    my $last_slow = $state->{last_slow} ? {%{$state->{last_slow}},
+        time => HABridge_Timestamp($state->{last_slow}{time}),
+        duration_ms => 0 + sprintf('%.3f', $state->{last_slow}{duration_ms})} : undef;
+    my %ha_latency = map { $_ => {%{$state->{ha_latency}{$_}}, unit => 'ms'} } keys %{$state->{ha_latency} // {}};
+    return {enabled => JSON::PP::true, started_at => HABridge_Timestamp($state->{performance_started_at}),
+        sample_seconds => 0 + sprintf('%.1f', $span), metrics => \%metrics, counters => \%counters, rates_per_second => \%rates,
+        ha_latency => \%ha_latency, ha_started_at => $state->{ha_started_at}, last_slow => $last_slow, file_log => $file,
+        ha_sample_age_seconds => defined($state->{ha_latency_at}) ? int($now - $state->{ha_latency_at}) : undef,
+        output_bytes => length($client->{output} // ''), input_bytes => length($client->{input} // ''),
+        output_high_water_bytes => $state->{output_high_water} // 0,
+        connections => $state->{connections} // 0, disconnects => $state->{disconnects} // 0,
+        reading_frames_skipped => $client->{reading_frames_skipped} // 0,
+        queue_samples_pending => scalar @{$client->{queue_samples} // []}};
+}
+
+sub HABridge_PerformanceTimer {
+    my ($bridge) = @_;
+    RemoveInternalTimer($bridge, 'HABridge_PerformanceTick');
+    my $state = $bridge->{helper}{hab} or return;
+    return unless $state->{diagnostics};
+    $state->{performance_started} //= clock_gettime(CLOCK_MONOTONIC);
+    $state->{performance_started_at} //= scalar gettimeofday();
+    $state->{performance_expected} = clock_gettime(CLOCK_MONOTONIC) + 1;
+    InternalTimer(gettimeofday() + 1, 'HABridge_PerformanceTick', $bridge, 0);
+}
+
+sub HABridge_PerformanceTick {
+    my ($bridge) = @_;
+    my $state = $bridge->{helper}{hab} or return;
+    return unless $state->{diagnostics};
+    my $delay = clock_gettime(CLOCK_MONOTONIC) - $state->{performance_expected};
+    HABridge_PerformanceRecord($state, 'fhem_loop_delay_ms', ($delay > 0 ? $delay : 0) * 1000);
+    HABridge_LogOffer($bridge, 'fhem_loop_delay', $delay >= 0.1, duration_ms => 0 + sprintf('%.3f', ($delay > 0 ? $delay : 0) * 1000));
+    if (clock_gettime(CLOCK_MONOTONIC) - ($state->{performance_readings_at} // 0) < 30) {
+        HABridge_PerformanceTimer($bridge);
+        return;
+    }
+    $state->{performance_readings_at} = clock_gettime(CLOCK_MONOTONIC);
+    my $sample = HABridge_PerformanceSnapshot($state);
+    my $now = clock_gettime(CLOCK_MONOTONIC);
+    my $previous = $state->{log_traffic};
+    my %totals = map { $_ => ($state->{performance}{$_} // {})->{total} // 0 } qw(rx_bytes tx_bytes rx_frames tx_frames);
+    my $interval = $previous ? $now - $previous->{time} : 0;
+    my %rates = map { $_ => $interval > 0 ? 0 + sprintf('%.3f', ($totals{$_} - $previous->{$_}) / $interval) : undef } keys %totals;
+    HABridge_LogOffer($bridge, 'traffic_summary', 1, interval_seconds => 0 + sprintf('%.3f', $interval),
+        counters => \%totals, rates_per_second => \%rates, input_bytes => $sample->{input_bytes},
+        output_bytes => $sample->{output_bytes}, output_high_water_bytes => $sample->{output_high_water_bytes},
+        reading_frames_skipped => $sample->{reading_frames_skipped},
+        dropped_records => $sample->{file_log}{dropped_records});
+    $state->{log_traffic} = {time => $now, %totals};
+    readingsBeginUpdate($bridge);
+    for my $metric (qw(request_ms fhem_loop_delay_ms output_queue_ms)) {
+        my $value = $sample->{metrics}{$metric} or next;
+        readingsBulkUpdate($bridge, "latency_${metric}_$_", $value->{$_}) for qw(count minimum average maximum latest);
+    }
+    for my $metric (keys %{$state->{ha_latency} // {}}) {
+        my $value = $state->{ha_latency}{$metric};
+        readingsBulkUpdate($bridge, "latency_ha_${metric}_$_", $value->{$_}) for qw(count minimum average maximum latest);
+    }
+    readingsBulkUpdate($bridge, 'diagnosticLogMode', $sample->{file_log}{mode});
+    readingsBulkUpdate($bridge, 'diagnosticLogDropped', $sample->{file_log}{dropped_records});
+    readingsBulkUpdate($bridge, 'diagnosticLogError', $sample->{file_log}{error} // '-');
+    readingsBulkUpdate($bridge, 'latencyStartedAt', $sample->{started_at});
+    readingsEndUpdate($bridge, 0); # Diagnostics must not generate a FHEM event storm.
+    HABridge_PerformanceTimer($bridge);
 }
 
 sub HABridge_DiagnosticTimer {
@@ -245,6 +633,7 @@ sub HABridge_MemorySample {
         txBytes => ($state->{tx_bytes} // 0) + ($client->{tx_bytes} // 0),
         inputBytes => length($client->{input} // ''),
         outputBytes => length($client->{output} // ''),
+        diagnosticQueueBytes => length(($state->{log_writer} // {})->{buffer} // ''),
         subscriptions => scalar keys %{ $client->{subscriptions} // {} },
         readingFilters => 0,
         groups => $client->{group_count} // 0,
@@ -269,7 +658,7 @@ sub HABridge_MemorySample {
         $sample{"${label}Bytes"} += bytes::length($_->{raw} // '') for values %$cache;
     }
     $sample{bridgePayloadBytes} = $metadata_bytes + $sample{inputBytes} + $sample{outputBytes}
-        + $sample{startupSetsBytes} + $sample{controlPagesBytes};
+        + $sample{startupSetsBytes} + $sample{controlPagesBytes} + $sample{diagnosticQueueBytes};
     $sample{bridgePerlBytes} = HABridge_PerlBytes($state) // 'unavailable';
     return \%sample;
 }
@@ -281,16 +670,20 @@ sub HABridge_PerlBytes {
 
     # Measure the live scalar slots, not copies of the strings. Follow only
     # owned plain Perl data, never the link to FHEM or socket/file objects.
-    my @owned = map { \$state->{$_} } grep { !ref($state->{$_}) || /\A(?:index|index_by_name|ids|metadata_revision)\z/ } keys %$state;
+    my @owned = map { \$state->{$_} } grep { !ref($state->{$_}) || /\A(?:index|index_by_name|ids|metadata_revision|performance|ha_latency|traffic|slow_request|log_traffic)\z/ } keys %$state;
     my $size = Devel::Size::size($state);
     if (my $client = $state->{client}) {
         push @owned, map { \$client->{$_} }
-            grep { !ref($client->{$_}) || /\A(?:subscriptions|startup_sets|control_pages)\z/ } keys %$client;
+            grep { !ref($client->{$_}) || /\A(?:subscriptions|startup_sets|control_pages|queue_samples)\z/ } keys %$client;
         $size += Devel::Size::size($client);
         if (my $upload = $client->{attribute_upload}) {
             push @owned, map { \$upload->{$_} } grep { !ref($upload->{$_}) } keys %$upload;
             $size += Devel::Size::size($upload);
         }
+    }
+    if (my $writer = $state->{log_writer}) {
+        push @owned, map { \$writer->{$_} } grep { !ref($writer->{$_}) } keys %$writer;
+        $size += Devel::Size::size($writer);
     }
     return $size + Devel::Size::total_size(\@owned) - Devel::Size::size(\@owned);
 }
@@ -346,6 +739,7 @@ sub HABridge_MemoryTick {
 sub HABridge_Status {
     my ($bridge, $status, %details) = @_;
     $bridge->{helper}{hab}{status} = $status;
+    HABridge_LogOffer($bridge, 'connection', 1, state => $status, reason => $details{statusReason});
     my $level = $status eq 'error' ? 3 : 4;
     my $reason = $details{statusReason} // 'No reason recorded';
     $reason .= "; $details{lastErrorDetail}"
@@ -415,6 +809,8 @@ sub HABridge_TlsIdentity {
 sub HABridge_Undef {
     my ($bridge) = @_;
     RemoveInternalTimer($bridge, 'HABridge_MemoryTick');
+    RemoveInternalTimer($bridge, 'HABridge_PerformanceTick');
+    HABridge_LogStop($bridge);
     my $state = delete $bridge->{helper}{hab};
     return undef unless $state;
     HABridge_StopTransport($bridge, $state);
@@ -452,6 +848,7 @@ sub HABridge_Accept {
     $state->{client} = $client;
     $bridge->{CD} = $socket;
     ++$state->{connections};
+    $client->{session_id} = ($state->{epoch} // '') . ':' . $state->{connections};
     HABridge_Watch($client);
     InternalTimer(gettimeofday() + 5, 'HABridge_Deadline', $client, 0);
 }
@@ -522,6 +919,7 @@ sub HABridge_Queue {
         my $stream = $message->{stream};
         ++$client->{reading_frames_skipped};
         return 1 if $client->{reading_gaps}{$stream}++;
+        HABridge_LogOffer($client->{bridge}, 'reading_gap', 1, stream => $stream);
         # Let HA repair this stream. Leave room for responses and real events.
         return HABridge_Queue($client, {
             type => 'reading_gap', stream => $stream, seq => $message->{seq},
@@ -536,6 +934,14 @@ sub HABridge_Queue {
     if (my $bridge = $client->{bridge}) {
         my $state = $bridge->{helper}{hab};
         if ($state && $state->{diagnostics}) {
+            HABridge_PerformanceRecord($state, 'tx_frames', 1);
+            my $now = clock_gettime(CLOCK_MONOTONIC);
+            my $samples = $client->{queue_samples} //= [];
+            # At most ten samples/sec and 32 outstanding byte-offset markers.
+            if (@$samples < 32 && $now - ($client->{queue_sample_at} // 0) >= 0.1) {
+                push @$samples, [($client->{tx_bytes} // 0) + length($client->{output}), $now];
+                $client->{queue_sample_at} = $now;
+            }
             my $stats = $state->{traffic}{$message->{type} // 'reply'} //= [0, 0];
             ++$stats->[0];
             $stats->[1] += length($bytes);
@@ -618,6 +1024,17 @@ sub HABridge_Write {
     }
     return HABridge_Close($client, 'TLS write returned zero bytes', 1) unless $written;
     $client->{tx_bytes} += $written;
+    my $state = $client->{bridge}{helper}{hab};
+    if ($state && $state->{diagnostics}) {
+        HABridge_PerformanceRecord($state, 'tx_bytes', $written);
+        my $samples = $client->{queue_samples} // [];
+        while (@$samples && $samples->[0][0] <= $client->{tx_bytes}) {
+            my $sample = shift @$samples;
+            my $elapsed = (clock_gettime(CLOCK_MONOTONIC) - $sample->[1]) * 1000;
+            HABridge_PerformanceRecord($state, 'output_queue_ms', $elapsed);
+            HABridge_LogOffer($client->{bridge}, 'output_queue', $elapsed >= 100, duration_ms => 0 + sprintf('%.3f', $elapsed));
+        }
+    }
     delete @$client{qw(wait write_size)};
     substr($client->{output}, 0, $written, '');
     delete $client->{reading_gaps} if $client->{reading_gaps} &&
@@ -693,8 +1110,23 @@ sub HABridge_Drain {
             return HABridge_Close($client, 'Invalid bridge request frame', 1);
         }
         my $started = $client->{last_input} = clock_gettime(CLOCK_MONOTONIC);
+        $client->{request_started} = $started;
+        $client->{current_request} = $request->{id};
+        delete $client->{request_result};
         HABridge_Request($client, $request);
+        delete $client->{request_started};
         my $elapsed = clock_gettime(CLOCK_MONOTONIC) - $started;
+        my $state = $client->{bridge}{helper}{hab};
+        HABridge_PerformanceRecord($state, 'request_ms', $elapsed * 1000);
+        HABridge_LogOffer($client->{bridge}, 'request', $elapsed >= 0.05 || defined($client->{request_result}) && $client->{request_result} ne 'ok',
+            request => $request->{id}, operation => $request->{op}, device => $request->{device},
+            device_name => ($state->{index} // {})->{$request->{device} // ''},
+            result => $client->{request_result} // 'deferred', duration_ms => 0 + sprintf('%.3f', $elapsed * 1000));
+        delete @$client{qw(request_result current_request)};
+        HABridge_PerformanceRecord($state, $request->{op} . '_ms', $elapsed * 1000)
+            if $request->{op} =~ /\A(?:ping|describe|subscribe|subscribe_more|list|execute|invoke|attributes|edit_attribute|config_status)\z/;
+        HABridge_PerformanceRecord($state, 'rx_frames', 1);
+        HABridge_PerformanceRecord($state, 'rx_bytes', length($line));
         HABridge_ReportSlowRequest($client, $request, $elapsed) if $elapsed >= HAB_SLOW_REQUEST;
         if (HABridge_YieldAfter($request) || $elapsed >= HAB_REQUEST_YIELD) {
             # Give FHEM's other descriptors and timers a turn, even if the next
@@ -735,14 +1167,24 @@ sub HABridge_ReportSlowRequest {
         $bridge->{NAME}, $op, $section ? "/$section" : '', $name, $request->{id} // '-', $elapsed * 1000));
 }
 
+sub HABridge_Timing {
+    my ($client) = @_;
+    return () unless $client->{performance_diagnostics} && defined($client->{request_started}) &&
+        $client->{bridge}{helper}{hab}{diagnostics};
+    return (_timing_ms => 0 + sprintf('%.3f',
+        (clock_gettime(CLOCK_MONOTONIC) - $client->{request_started}) * 1000));
+}
+
 sub HABridge_Reply {
     my ($client, $request, %fields) = @_;
-    return HABridge_Queue($client, {id => $request->{id}, ok => JSON::PP::true, %fields});
+    $client->{request_result} = 'ok' if ($client->{current_request} // '') eq $request->{id};
+    return HABridge_Queue($client, {id => $request->{id}, ok => JSON::PP::true, HABridge_Timing($client), %fields});
 }
 
 sub HABridge_Error {
     my ($client, $request, $code, $message) = @_;
-    return HABridge_Queue($client, {id => $request->{id}, ok => JSON::PP::false,
+    $client->{request_result} = $code if ($client->{current_request} // '') eq $request->{id};
+    return HABridge_Queue($client, {id => $request->{id}, ok => JSON::PP::false, HABridge_Timing($client),
         error => {code => $code, (defined($message) ? (message => $message) : ())}});
 }
 
@@ -853,16 +1295,46 @@ sub HABridge_Request {
         return HABridge_Error($client, $request, 'unsupported_version')
             unless HABridge_Number($request->{version}) && $request->{version} eq '1';
         $client->{authenticated} = 1;
+        $client->{performance_diagnostics} = ref($request->{features}) eq 'ARRAY' &&
+            grep { defined($_) && !ref($_) && $_ eq 'performance_diagnostics' } @{$request->{features}};
         $client->{reading_batches} = ref($request->{features}) eq 'ARRAY' &&
             grep { defined($_) && !ref($_) && $_ eq 'reading_batches' } @{$request->{features}};
         HABridge_Status($client->{bridge}, 'online', statusReason => 'Authenticated Home Assistant',
             lastConnected => TimeNow(), subscribedDefinitions => 0);
         $state->{epoch} //= sprintf('%d:%.6f', $$, scalar gettimeofday());
-        return HABridge_Reply($client, $request, version => 1, server_id => $state->{server_id},
+        $client->{session_id} = $state->{epoch} . ':' . ($state->{connections} // 0);
+        return HABridge_Reply($client, $request, session_id => $client->{session_id}, version => 1, server_id => $state->{server_id},
             epoch => $state->{epoch},
-            capabilities => [qw(list describe read subscribe subscribe_append subscribe_more subscription_delta catalog_scope reading_batches config_status_push profile_cache attribute_values ha_selection invoke attributes set_attribute device_controls reading_filter device_logs ping paced_requests attribute_editor config_save)]);
+            capabilities => [qw(list describe read subscribe subscribe_append subscribe_more subscription_delta catalog_scope reading_batches config_status_push profile_cache attribute_values ha_selection invoke attributes set_attribute device_controls reading_filter device_logs ping paced_requests attribute_editor config_save performance_diagnostics)]);
     }
-    return HABridge_Reply($client, $request) if $op eq 'ping';
+    if ($op eq 'ping') {
+        if ($client->{performance_diagnostics} && $request->{reset_diagnostics}) {
+            HABridge_PerformanceReset($client->{bridge});
+        }
+        if ($state->{diagnostics} && $client->{performance_diagnostics}) {
+            my $incoming = $request->{ha_latency};
+            if (ref($incoming) eq 'HASH') {
+                my %safe;
+                for my $key (qw(ping_rtt_ms request_rtt_ms transport_wait_ms ha_loop_delay_ms ha_write_wait_ms)) {
+                    my $metric = $incoming->{$key};
+                    next unless ref($metric) eq 'HASH';
+                    my @fields = qw(count minimum average maximum latest);
+                    next if grep { !HABridge_Number($metric->{$_}) || $metric->{$_} < 0 || $metric->{$_} > 1e12 } @fields;
+                    $safe{$key} = {map { $_ => 0 + $metric->{$_} } @fields};
+                    $safe{$key}{slow_count} = 0 + $metric->{slow_count} if HABridge_Number($metric->{slow_count}) && $metric->{slow_count} >= 0;
+                    $safe{$key}{maximum_at} = $metric->{maximum_at}
+                        if defined($metric->{maximum_at}) && !ref($metric->{maximum_at}) &&
+                            length($metric->{maximum_at}) <= 40 && $metric->{maximum_at} =~ /\A[0-9T:+.Z-]+\z/;
+                }
+                $state->{ha_latency} = \%safe;
+                $state->{ha_latency_at} = clock_gettime(CLOCK_MONOTONIC);
+                $state->{ha_started_at} = $request->{ha_started_at}
+                    if defined($request->{ha_started_at}) && !ref($request->{ha_started_at}) && length($request->{ha_started_at}) <= 64;
+            }
+            return HABridge_Reply($client, $request, _performance => HABridge_PerformanceSnapshot($state));
+        }
+        return HABridge_Reply($client, $request);
+    }
     return HABridge_SaveRequest($client, $request, $client->{bridge})
         if $op eq 'config_status' || $op eq 'config_save';
     return HABridge_Unsubscribe($client, $request) if $op eq 'unsubscribe';
@@ -1772,6 +2244,10 @@ sub HABridge_ReadingFrames {
     return HABridge_Queue($client, $message);
 }
 
+if (!caller && ($ARGV[0] // '') eq '--diagnostic-writer') {
+    exec {$^X} $^X, '-e', HABridge_WriterProgram(), $ARGV[1] or POSIX::_exit(72);
+}
+
 1;
 
 
@@ -1837,6 +2313,14 @@ sub HABridge_ReadingFrames {
       Payload sizes are estimates, not the FHEM process or container memory.
       Perl structure estimates require Devel::Size; otherwise those values
       report unavailable. Rates become available after 60 seconds.</li>
+    <li><code>get &lt;name&gt; latency</code><br>
+      JSON summary since diagnosis began: count, minimum, maximum, average,
+      latest value, maximum timestamp and threshold exceedances. Includes
+      local writer status, file path and lost diagnostic records.
+      Durations use milliseconds. HA round-trip time is not pure network latency.
+      No reading payloads or command arguments are recorded.</li>
+    <li><code>get &lt;name&gt; latencyReset</code><br>
+      Starts a new local measurement period. Files and the connection remain intact.</li>
     <li><code>get &lt;name&gt; traffic</code><br>
       Shows frame and byte counters by message type, the highest output buffer
       level and skipped reading frames. Counters require bridgeDiagnostics=1.</li>
@@ -1857,6 +2341,16 @@ sub HABridge_ReadingFrames {
       taking at least 50 ms are logged at level 3, catalogue diagnostics at
       level 4. Set the attribute to 0 to stop this additional recording.
       Enabling it starts fresh traffic counters.</li>
+    <li><a id="HABridge-attr-bridgeDiagnosticLog"></a><code>bridgeDiagnosticLog off|slow|all</code><br>
+      Default off. slow records threshold exceedances, errors and 30-second
+      operational summaries; all records
+      measurements for 30 minutes, then falls back to slow. Recording also enables
+      the required measurements. Files: global modpath/log/HABridge-NAME-PORT.jsonl,
+      at most 4 MiB each plus three rotated files. A separate exec writer performs
+      disk I/O; the FHEM process uses a nonblocking, 256 KiB bounded pipe queue.
+      Full queues discard diagnostic records, never bridge commands. Writer errors
+      and losses are shown by get latency. Timer checks run once per second;
+      summary readings update every 30 seconds without reading events.</li>
     <li><a id="HABridge-attr-memoryDiagnostics"></a><code>memoryDiagnostics &lt;seconds&gt;</code><br>
       Default 0 (off). An interval from 10 to 3600 seconds enables periodic
       bridge memory readings and a level 3 log entry. Changing the interval
@@ -1946,6 +2440,14 @@ sub HABridge_ReadingFrames {
       FHEM-Prozess- oder Containerwerte. Perl-Strukturgr&ouml;&szlig;en
       ben&ouml;tigen Devel::Size; sonst steht dort unavailable.
       Raten werden nach 60 Sekunden berechnet.</li>
+    <li><code>get &lt;name&gt; latency</code><br>
+      JSON-&Uuml;bersicht seit Diagnosebeginn: Anzahl, Minimum, Maximum,
+      Durchschnitt, letzter Wert, Zeitpunkt des Maximums und &Uuml;berschreitungen.
+      Enth&auml;lt Writerstatus, Dateipfad und verlorene Diagnosedatens&auml;tze.
+      Zeitwerte in Millisekunden. HA-Antwortzeit ist keine reine Netzwerklatenz.
+      Reading-Inhalte und Befehlsargumente werden nicht aufgezeichnet.</li>
+    <li><code>get &lt;name&gt; latencyReset</code><br>
+      Beginnt einen neuen lokalen Messzeitraum; Dateien und Verbindung bleiben erhalten.</li>
     <li><code>get &lt;name&gt; traffic</code><br>
       Zeigt Nachrichten- und Bytez&auml;hler je Nachrichtentyp, den h&ouml;chsten
       Ausgabepufferstand und ausgelassene Reading-Nachrichten.
@@ -1967,6 +2469,17 @@ sub HABridge_ReadingFrames {
       Anfragen ab 50 ms werden mit Loglevel 3 protokolliert,
       Katalogdiagnosen mit Loglevel 4. Wert 0 beendet diese Zusatzaufzeichnung.
       Einschalten beginnt mit neuen Verkehrsz&auml;hlern.</li>
+    <li><a id="HABridge-attr-bridgeDiagnosticLog"></a><code>bridgeDiagnosticLog off|slow|all</code><br>
+      Standard off. slow zeichnet &Uuml;berschreitungen, Fehler und alle 30 Sekunden
+      eine Betriebszusammenfassung auf; all zeichnet
+      Messungen f&uuml;r 30 Minuten auf und wechselt danach auf slow.
+      Dateiaufzeichnung aktiviert auch die erforderlichen Messungen.
+      Dateien: global modpath/log/HABridge-NAME-PORT.jsonl, je maximal 4 MiB
+      und drei rotierte Dateien. Ein separater Writer erledigt Datei-I/O.
+      FHEM verwendet eine nichtblockierende, auf 256 KiB begrenzte Pipe-Warteschlange.
+      Volle Puffer verwerfen Diagnosedatens&auml;tze, keine Steuerbefehle.
+      Writerfehler und Verluste stehen in get latency. Timerpr&uuml;fung jede Sekunde;
+      &Uuml;bersichtsreadings alle 30 Sekunden ohne Reading-Ereignisse.</li>
     <li><a id="HABridge-attr-memoryDiagnostics"></a><code>memoryDiagnostics &lt;Sekunden&gt;</code><br>
       Standard 0 (aus). Ein Intervall von 10 bis 3600 Sekunden aktiviert
       regelm&auml;&szlig;ige Speicherreadings der Bridge und einen Logeintrag

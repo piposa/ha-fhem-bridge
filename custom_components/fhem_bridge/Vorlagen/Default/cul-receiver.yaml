@@ -1,0 +1,15 @@
+schema: 1
+key: cul-receiver
+name: CUL / TSCUL Funkempfänger
+origin: default
+version: 2026-11-28T02:00:00Z-01
+match:
+- type: CUL
+- type: TSCUL
+default_role: metadata
+roles:
+  metadata:
+    name: Funkempfänger
+    layout: metadata
+    remaining_readings: diagnostic
+items: []

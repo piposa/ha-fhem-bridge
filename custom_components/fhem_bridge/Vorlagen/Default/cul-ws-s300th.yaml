@@ -2,9 +2,13 @@ schema: 1
 key: cul-ws-s300th
 name: CUL_WS S300TH
 origin: default
-version: 2026-11-16T16:14:00Z-01
+version: 2026-11-28T02:00:00Z-01
 match:
 - type: CUL_WS
+  models:
+  - S300TH
+  - S300
+- type: TSCUL_WS
   models:
   - S300TH
   - S300

@@ -33,6 +33,8 @@ from .entity_refresh import refresh_platform
 from .profiles import command_description, fields_for, parse_specs, serialize_inputs
 from .publications import Publications, technical
 from .template_library import model_of
+from .performance import Performance
+from .diagnostic_log import DiagnosticLog
 
 _LOGGER = logging.getLogger(__name__)
 _SYNC_LOGGER = logging.getLogger(__name__ + ".sync")
@@ -46,7 +48,8 @@ LEGACY_READING_LIMIT = 128
 
 def make_client(data, push=None):
     """Create a transport for a configured endpoint."""
-    return BridgeClient(data["host"], data["port"], data["token"], data.get(CONF_FINGERPRINT, ""), push)
+    return BridgeClient(data["host"], data["port"], data["token"], data.get(CONF_FINGERPRINT, ""), push,
+                        diagnostics=data.get("performance_diagnostics", False) or data.get("diagnostic_log_mode", "off") != "off")
 
 
 class Runtime:
@@ -56,6 +59,9 @@ class Runtime:
         self.hass = hass
         self.entry = entry
         self.client = None
+        self.diagnostic_log = None
+        self.diagnostic_summary = None
+        self.performance = Performance() if (getattr(entry, "data", {}).get("performance_diagnostics", False) or getattr(entry, "data", {}).get("diagnostic_log_mode", "off") != "off") else None
         self.task = None
         options = settings(entry)
         self.loaded_settings = options
@@ -94,6 +100,7 @@ class Runtime:
         self.subscription_streams = {}
         self.inactive_sources = set()
         self.entity_platforms = {}
+        self.sync_phase = "waiting"
         self.sync_number = 0
         self.sync_revision = None
         self.recovering_sources = set()
@@ -122,8 +129,51 @@ class Runtime:
         self.config_status = None
         self.config_notification_context = None
 
+    def _start_diagnostic_log(self):
+        mode = self.entry.data.get("diagnostic_log_mode", "off")
+        if mode != "off":
+            self.diagnostic_log = DiagnosticLog.start(
+                self.hass.config.path("fhem_bridge_diagnostics", self.entry.entry_id + ".jsonl"), mode)
+
+    def _check_import_ready(self):
+        pending = self.hass.data.get("fhem_bridge_import_timing", {}).get(self.entry.entry_id)
+        if pending is None or not self.connected or settings(self.entry) != self.loaded_settings:
+            return
+        registry = dr.async_get(self.hass)
+        ready = {key for key in pending["keys"]
+                 if all(source in self.active for source in self.groups.get(key, {}).get("members", [key]))
+                 and registry.async_get_device_by_identifier((DOMAIN, self.identifier(key)), self.entry.entry_id)}
+        from .panel import finish_import_timing
+        finish_import_timing(self.hass, self.entry, ready)
+
+    def _diagnostic_update(self):
+        if self.diagnostic_log and self.diagnostic_log.stopping:
+            self._start_diagnostic_log()
+            self.client.diagnostic_log = self.diagnostic_log
+        if self.diagnostic_log and self.client:
+            now = monotonic()
+            totals = {key: sum(value for name, value in counter.items() if name.startswith(prefix))
+                      for key, counter, prefix in (
+                          ("rx_bytes", self.client.bytes, "rx:"), ("tx_bytes", self.client.bytes, "tx:"),
+                          ("rx_frames", self.client.frames, "rx:"), ("tx_frames", self.client.frames, "tx:"))}
+            previous = self.diagnostic_summary
+            if previous is None or now - previous[0] >= 30:
+                elapsed = now - previous[0] if previous else 0
+                delta = {key: value - previous[1].get(key, 0) for key, value in totals.items()} if previous else totals
+                transport = getattr(self.client.writer, "transport", None)
+                self.diagnostic_log.offer("traffic_summary", slow=True, session=self.client.session_id,
+                    interval_seconds=round(elapsed, 3), counters=totals,
+                    rates_per_second={key: round(value / elapsed, 3) if elapsed else None for key, value in delta.items()},
+                    output_bytes=transport.get_write_buffer_size() if transport else 0,
+                    pending_requests=len(self.client.pending), active_definitions=len(self.active),
+                    dropped_records=self.diagnostic_log.dropped)
+                self.diagnostic_summary = now, totals
+        self._check_import_ready()
+        self._notify_source(f"bridge-performance:{self.entry.unique_id}")
+
     async def start(self):
         """Load profiles before the entity platforms start."""
+        self._start_diagnostic_log()
         for phase, operation in (("templates", self.publications.load), ("initial_sync", self._connect)):
             started = monotonic()
             _SETUP_LOGGER.debug("Bridge %s setup phase=%s started", self.entry.entry_id, phase)
@@ -146,15 +196,22 @@ class Runtime:
         if self.retry_handle is not None:
             self.retry_handle.cancel()
             self.retry_handle = None
-        if self.task is not None:
-            self.task.cancel()
-            await asyncio.wait({self.task})
-            if not self.task.cancelled():
-                self.task.result()
-        if self.client is not None:
-            await self.client.close()
+        try:
+            if self.task is not None:
+                self.task.cancel()
+                await asyncio.wait({self.task})
+                if not self.task.cancelled() and (error := self.task.exception()) is not None:
+                    _LOGGER.error("Bridge entry %s session had failed before unload", self.entry.entry_id,
+                                  exc_info=(type(error), error, error.__traceback__))
+        finally:
+            if self.diagnostic_log is not None:
+                self.diagnostic_log.offer("stopped", slow=True)
+                self.diagnostic_log.close()
+            if self.client is not None:
+                await self.client.close()
 
     async def _connect(self):
+        self.sync_phase = "connection"
         entry_id = self.entry.entry_id
         _LOGGER.debug("Bridge entry %s: opening TLS session and authenticating", entry_id)
         self.sequences.clear()
@@ -165,7 +222,13 @@ class Runtime:
         self.retry_delays.clear()
         self.metadata_dirty.clear()
         self.sync_revision = None
+        if self.diagnostic_log and self.diagnostic_log.stopping:
+            self._start_diagnostic_log()
         self.client = make_client(self.entry.data, self._push)
+        self.diagnostic_summary = None
+        self.client.performance = self.performance
+        self.client.diagnostic_log = self.diagnostic_log
+        self.client.diagnostic_listener = self._diagnostic_update
         try:
             server_id = await self.client.connect()
             self.client.reader_task.add_done_callback(lambda _: self.changed.set())
@@ -173,6 +236,9 @@ class Runtime:
                 raise BridgeError("unexpected_server")
             _LOGGER.debug("Bridge entry %s: session authenticated, synchronizing %d definitions",
                           entry_id, len(self.selected))
+            if self.performance:
+                self.client.monitor_task = self.entry.async_create_background_task(
+                    self.hass, self.client.monitor(), "FHEM Bridge diagnostic monitor")
             if "config_status_push" in self.client.capabilities:
                 self.client.heartbeat = self.entry.async_create_background_task(
                     self.hass, self.client.keepalive(), "FHEM Bridge heartbeat"
@@ -180,9 +246,14 @@ class Runtime:
             await self._sync()
             if "config_save" in self.client.capabilities:
                 await self.configuration_status()
+            self.sync_phase = "ready"
+            if self.performance:
+                self.performance.add("connections", 1)
             self.connected = True
             self.connection_error = self.disconnect_reason = None
             self.last_connected = datetime.now(UTC)
+            if self.diagnostic_log:
+                self.diagnostic_log.offer("connected", slow=True, bridge=self.entry.entry_id, session=self.client.session_id)
             self._notify_all()
             _LOGGER.debug("Bridge entry %s online with %d active definitions", entry_id, len(self.active))
         except BaseException:
@@ -209,9 +280,11 @@ class Runtime:
             self.active.clear()
             started = monotonic()
             failures = {}
+            self.sync_phase = "profiles"
             profiles = await self.client.descriptions(self.selected, self.selected, cached=retained,
                                                       failures=failures)
             described = monotonic()
+            self.sync_phase = "templates"
             for device, profile in profiles.items():
                 if retained.get(device) is not profile:
                     if error := await self._read_calculator_units(device, profile):
@@ -231,8 +304,10 @@ class Runtime:
             resolved = monotonic()
             previous_profiles = self.profiles
             self.profiles = profiles
+            self.sync_phase = "subscriptions"
             await self._subscribe_profiles(profiles)
             subscribed = monotonic()
+            self.sync_phase = "entities"
             self._update_device_names(profiles)
             if self.entity_platforms:
                 changed = {device for device in previous_profiles.keys() | profiles.keys()
@@ -248,6 +323,11 @@ class Runtime:
     def _log_sync(self, reason, started, phases):
         self.sync_number += 1
         elapsed = monotonic() - started
+        if self.diagnostic_log:
+            self.diagnostic_log.offer("sync", slow=elapsed >= 5, bridge=self.entry.entry_id,
+                                      session=self.client.session_id, reason=reason, duration_ms=round(elapsed * 1000, 3),
+                                      active=len(self.active), failed=len(self.subscription_errors),
+                                      phases_ms={name: round(duration * 1000, 3) for name, duration in phases.items()})
         _SYNC_LOGGER.log(
             logging.WARNING if elapsed >= 5 else logging.DEBUG,
             "Bridge %s sync=%d reason=%s revision=%s total_ms=%.0f active=%d failed=%d phases_ms=%s",
@@ -648,13 +728,22 @@ class Runtime:
                                     await self.configuration_status()
                             else:
                                 await self.client.request("ping")
-                except CONNECTION_ERRORS as err:
+                except Exception as err:
                     reason = str(err) if isinstance(err, BridgeError) else type(err).__name__
+                    unexpected = not isinstance(err, (BridgeError, OSError, TimeoutError))
+                    if getattr(self, "performance", None):
+                        self.performance.add("session_failures", 1)
                     if self.connected:
                         self.last_disconnected = datetime.now(UTC)
-                        _LOGGER.warning("Bridge entry %s connection interrupted (%s)", self.entry.entry_id, reason)
+                        _LOGGER.warning("Bridge entry %s connection interrupted (%s)", self.entry.entry_id, reason,
+                                        exc_info=unexpected)
                     elif reason != retry_reason:
-                        _LOGGER.warning("Bridge entry %s reconnect failed (%s)", self.entry.entry_id, reason)
+                        _LOGGER.warning("Bridge entry %s reconnect failed (%s)", self.entry.entry_id, reason,
+                                        exc_info=unexpected)
+                    _LOGGER.debug("Bridge entry %s session failure details", self.entry.entry_id, exc_info=True)
+                    if self.diagnostic_log:
+                        self.diagnostic_log.offer("session_error", slow=True, bridge=self.entry.entry_id,
+                                                  session=self.client.session_id, reason=reason)
                     retry_reason = reason
                     self.connected = False
                     _LOGGER.debug("Bridge entry %s reconnect scheduled in about %d s (%s)",
@@ -767,14 +856,22 @@ class Runtime:
         for device in devices:
             self._notify_source(device)
         for listener in tuple(self.listeners.get(f"bridge-status:{self.entry.unique_id}", ())):
-            listener(None)
+            self._notify_listener(f"bridge-status:{self.entry.unique_id}", listener)
 
     def _notify_source(self, device):
         for listener in tuple(self.listeners.get(device, ())):
-            listener(None)
+            self._notify_listener(device, listener)
         for listeners in self.reading_listeners.get(device, {}).values():
             for listener in tuple(listeners):
-                listener(None)
+                self._notify_listener(device, listener)
+
+    def _notify_listener(self, device, listener):
+        """Keep an entity callback from terminating the session supervisor."""
+        try:
+            listener(None)
+        except Exception:
+            _LOGGER.exception("Bridge entry %s state listener failed for source %s",
+                              self.entry.entry_id, device)
 
     def _notify_all(self):
         for device in self.listeners.keys() | self.reading_listeners.keys():

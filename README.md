@@ -8,8 +8,8 @@
 
 | Bestandteil | Stand |
 | --- | --- |
-| HA-Integration | **0.9.69 · Vorabversion** |
-| FHEM-Modul HABridge | **0.9.44** |
+| HA-Integration | **0.9.73 · Vorabversion** |
+| FHEM-Modul HABridge | **0.9.47** |
 | Home Assistant | **2026.11 oder neuer** |
 | Verbindung | Lokales TCP mit TLS und gemeinsamem Secret |
 
@@ -281,9 +281,17 @@ In FHEM zeigt `state` **online**, **offline**, **error** oder **disabled**. `sta
 | FHEM-Verbindungswechsel | `attr HA_Bridge verbose 4` | `deleteattr HA_Bridge verbose` – danach gilt wieder die globale Einstellung |
 | FHEM-Zeitmessung und Verkehrszähler | `attr HA_Bridge bridgeDiagnostics 1` | `attr HA_Bridge bridgeDiagnostics 0` |
 | Bridgeeigene Speicherentwicklung, Intervall in Sekunden | `attr HA_Bridge memoryDiagnostics 60` | `attr HA_Bridge memoryDiagnostics 0` |
+| HA-Verbindung und Statusfehler | Logger `custom_components.fhem_bridge.runtime` auf `debug` | Logger auf `warning` für Fehler; `critical` schaltet diese Meldungen ab |
+| HA-Anfrage-Timeouts | Logger `custom_components.fhem_bridge.client` auf `debug` | Logger auf `warning` für kurze Timeoutmeldungen; `critical` schaltet diese Meldungen ab |
 | HA-Einrichtungsdiagnose | Logger `custom_components.fhem_bridge.config_flow.diagnostics` auf `debug` | Logger auf `critical`; `warning` zeigt nur langsame Phasen |
 
 Die HA-Logger lassen sich mit der Aktion `logger.set_level` einstellen. Einrichtungsdiagnose und normale Verbindungsfehler sind getrennte Logger. Die neuen Einrichtungsdiagnosen protokollieren keine Secrets. FHEM-Speicherwerte beziehen sich auf Bridge-Puffer und Datenstrukturen, nicht auf den gesamten Prozess oder Container. `Devel::Size` ergänzt optional die Perl-Strukturschätzung.
+
+Für Latenzen liefert `get HA_Bridge latency` Min/Max/Durchschnitt und den Messzeitraum.
+`bridgeDiagnosticLog slow` beziehungsweise `bridgeDiagnosticLog all` aktiviert die lokale
+JSONL-Aufzeichnung. In HA stehen Statistik und Dateimodus unter **Verbindung konfigurieren**.
+Dateien werden begrenzt rotiert; die vollständige Aufzeichnung wechselt nach 30 Minuten
+zu Auffälligkeiten. [Messgrößen, Ressourcenbegrenzung und Auswertung](docs/diagnostics.md).
 
 Auf der HA-Integrationsseite stehen Debug-Protokollierung und Diagnosedownload zur Verfügung. In FHEM beschreibt `help HABridge` die aktuellen Befehle, Attribute und Readings.
 
@@ -310,3 +318,5 @@ Keine Secrets, Zertifikatschlüssel oder vollständigen privaten FHEM-Konfigurat
 ---
 
 <sub>[MIT-Lizenz](LICENSE) · Mit Unterstützung von OpenAI Codex entwickelt.</sub>
+
+CUL_EM und TSCUL_EM verwenden gemeinsame EMEM-/EMWZ-/EMGZ-Vorlagen über das FHEM-Attribut `model`. Stromzähler liefern kumulierte Energie in kWh und Leistung in kW. TSCUL_EM verwendet für die Leistung `last5Min` (5-Minuten-Mittel). Auch TSCUL_WS, TSCUL_TX, TSESA, TSHMS und TSKS300 werden durch passende Vorlagen unterstützt.

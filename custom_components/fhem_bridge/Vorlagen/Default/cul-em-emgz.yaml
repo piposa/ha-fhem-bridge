@@ -1,16 +1,19 @@
 schema: 1
 key: cul-em-emgz
-name: CUL_EM EMGZ
+name: CUL_EM / TSCUL_EM EMGZ
 origin: default
-version: 2026-11-16T16:14:00Z-01
+version: 2026-11-28T01:00:00Z-01
 match:
 - type: CUL_EM
+  models:
+  - EMGZ
+- type: TSCUL_EM
   models:
   - EMGZ
 default_role: meter
 roles:
   meter:
-    name: CUL_EM EMGZ
+    name: CUL_EM / TSCUL_EM EMGZ
     layout: meter
     remaining_readings: diagnostic
     readings:
@@ -20,7 +23,8 @@ roles:
         sensor_metadata:
           device_class: gas
           unit_of_measurement: m³
-          state_class: total
+          state_class: total_increasing
       current: sensor
+      last5Min: sensor
       peak: diagnostic
 items: []

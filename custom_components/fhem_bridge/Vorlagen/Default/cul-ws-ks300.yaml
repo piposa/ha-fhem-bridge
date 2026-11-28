@@ -2,9 +2,13 @@ schema: 1
 key: cul-ws-ks300
 name: CUL_WS KS300
 origin: default
-version: 2026-11-16T16:00:00Z-01
+version: 2026-11-28T02:00:00Z-01
 match:
 - type: CUL_WS
+  models:
+  - KS300
+  - KS300/2
+- type: TSCUL_WS
   models:
   - KS300
   - KS300/2
@@ -39,5 +43,6 @@ roles:
           state_class: total_increasing
           unit_of_measurement: mm
       is_raining: binary
+      israining: binary
       state: diagnostic
 items: []

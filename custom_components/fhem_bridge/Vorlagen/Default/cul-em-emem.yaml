@@ -1,16 +1,19 @@
 schema: 1
 key: cul-em-emem
-name: CUL_EM EMEM
+name: CUL_EM / TSCUL_EM EMEM
 origin: default
-version: 2026-11-16T16:14:00Z-01
+version: 2026-11-28T01:00:00Z-01
 match:
 - type: CUL_EM
+  models:
+  - EMEM
+- type: TSCUL_EM
   models:
   - EMEM
 default_role: meter
 roles:
   meter:
-    name: CUL_EM EMEM
+    name: CUL_EM / TSCUL_EM EMEM
     layout: meter
     remaining_readings: diagnostic
     readings:
@@ -20,10 +23,17 @@ roles:
         sensor_metadata:
           device_class: energy
           unit_of_measurement: kWh
-          state_class: total
+          state_class: total_increasing
       current:
         mode: sensor
         label: Leistung
+        sensor_metadata:
+          device_class: power
+          unit_of_measurement: kW
+          state_class: measurement
+      last5Min:
+        mode: sensor
+        label: Leistung (5-Minuten-Mittel)
         sensor_metadata:
           device_class: power
           unit_of_measurement: kW
@@ -33,4 +43,5 @@ roles:
         sensor_metadata:
           device_class: power
           unit_of_measurement: kW
+          state_class: measurement
 items: []

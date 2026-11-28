@@ -8,7 +8,12 @@
           "host": "Host",
           "port": "TLS port",
           "token": "Bridge token",
-          "name": "Bridge name (optional)"
+          "name": "Bridge name (optional)",
+          "performance_diagnostics": "Enable performance diagnostics",
+          "diagnostic_log_mode": "Diagnostic file"
+        },
+        "data_description": {
+          "diagnostic_log_mode": "Local, at most 16 MiB per bridge. File recording also enables measurements. No reading payloads or command arguments."
         }
       },
       "confirm_certificate": {
@@ -72,9 +77,14 @@
           "host": "FHEM address",
           "port": "Port",
           "token": "Secret",
-          "name": "Bridge name"
+          "name": "Bridge name",
+          "performance_diagnostics": "Enable performance diagnostics",
+          "diagnostic_log_mode": "Diagnostic file"
         },
-        "description": "Leave the secret empty to keep the existing one. Testing the connection briefly interrupts the bridge."
+        "description": "Leave the secret empty to keep the existing one. Testing the connection briefly interrupts the bridge.",
+        "data_description": {
+          "diagnostic_log_mode": "Local, at most 16 MiB per bridge. File recording also enables measurements. No reading payloads or command arguments."
+        }
       },
       "connection_certificate": {
         "title": "Confirm certificate",
@@ -492,6 +502,15 @@
       },
       "output_level_channel": {
         "name": "{channel} · Output level"
+      }
+    }
+  },
+  "selector": {
+    "diagnostic_log_mode": {
+      "options": {
+        "off": "Off",
+        "slow": "Problems and operational summaries",
+        "all": "All measurements for 30 minutes"
       }
     }
   }

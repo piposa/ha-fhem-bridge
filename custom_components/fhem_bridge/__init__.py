@@ -103,6 +103,7 @@ async def async_setup_entry(hass, entry):
         runtime.migrate_group_devices()
         runtime.publications.reconcile_registry()
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+        runtime._check_import_ready()
     except BaseException:
         if unsubscribe is not None:
             unsubscribe()
@@ -157,4 +158,5 @@ async def async_remove_entry(hass, entry):
     """Remove only the configuration notification belonging to this bridge."""
     from homeassistant.components import persistent_notification
 
+    hass.data.get("fhem_bridge_import_timing", {}).pop(entry.entry_id, None)
     persistent_notification.async_dismiss(hass, f"fhem_bridge_config_{entry.entry_id}")

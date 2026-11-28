@@ -119,6 +119,9 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             data_schema=vol.Schema(
                 {
                     vol.Optional("name", default=""): str,
+                    vol.Optional("performance_diagnostics", default=False): selector.BooleanSelector(),
+                    vol.Optional("diagnostic_log_mode", default="off"): selector.SelectSelector(
+                        selector.SelectSelectorConfig(options=["off", "slow", "all"], translation_key="diagnostic_log_mode")),
                     vol.Required("host"): str,
                     vol.Required("port", default=19091): vol.All(vol.Coerce(int), vol.Range(min=1, max=65535)),
                     vol.Required("token"): selector.TextSelector(
@@ -276,8 +279,7 @@ class DeviceOptions(config_entries.OptionsFlow):
             self.pending_connection = {
                 **entry.data, **user_input, "host": user_input["host"].strip(), "token": user_input.get("token") or entry.data["token"],
             }
-            if (bridge_title(self.pending_connection) != entry.title and
-                    all(self.pending_connection[key] == entry.data[key] for key in ("host", "port", "token"))):
+            if (all(self.pending_connection[key] == entry.data[key] for key in ("host", "port", "token"))):
                 self.hass.config_entries.async_update_entry(
                     entry, data=self.pending_connection, title=bridge_title(self.pending_connection))
                 return self.async_abort(reason="connection_saved")
@@ -293,6 +295,9 @@ class DeviceOptions(config_entries.OptionsFlow):
         return self.async_show_form(step_id="connection", errors=errors, description_placeholders=self.bridge_return(),
                                     data_schema=vol.Schema({
             vol.Required("name", default=entry.title): str,
+            vol.Optional("performance_diagnostics", default=entry.data.get("performance_diagnostics", False)): selector.BooleanSelector(),
+            vol.Optional("diagnostic_log_mode", default=entry.data.get("diagnostic_log_mode", "off")): selector.SelectSelector(
+                selector.SelectSelectorConfig(options=["off", "slow", "all"], translation_key="diagnostic_log_mode")),
             vol.Required("host", default=entry.data["host"]): str,
             vol.Required("port", default=entry.data["port"]): vol.All(vol.Coerce(int), vol.Range(min=1, max=65535)),
             vol.Optional("token"): selector.TextSelector(

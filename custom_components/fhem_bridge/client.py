@@ -5,10 +5,14 @@ from collections import Counter
 from hashlib import sha256
 from hmac import compare_digest
 import json
+import logging
 import ssl
+
+from .performance import Performance
 
 FRAME_LIMIT = 65536
 TIMEOUT = 8
+_LOGGER = logging.getLogger(__name__)
 
 
 class BridgeError(Exception):
@@ -56,7 +60,7 @@ async def probe_fingerprint(host, port):
 class BridgeClient:
     """A single TLS connection with correlated requests and push frames."""
 
-    def __init__(self, host, port, token, fingerprint, push=None):
+    def __init__(self, host, port, token, fingerprint, push=None, *, diagnostics=False):
         self.host = host
         self.port = port
         self.token = token
@@ -68,11 +72,18 @@ class BridgeClient:
         self.pending = {}
         self.serial = 0
         self.epoch = None
+        self.session_id = None
         self.heartbeat = None
+        self.monitor_task = None
         self.last_request = 0
         self.frames = Counter()
         self.bytes = Counter()
         self.capabilities = frozenset()
+        self.performance = Performance() if diagnostics else None
+        self.remote_performance = {}
+        self.last_latency_ping = 0
+        self.diagnostic_listener = None
+        self.diagnostic_log = None
 
     async def connect(self):
         """Verify TLS and negotiate the server protocol."""
@@ -85,7 +96,7 @@ class BridgeClient:
                 if not compare_digest(_fingerprint(self.writer), self.fingerprint):
                     raise BridgeError("certificate_changed")
                 self.reader_task = asyncio.create_task(self._read(reader, self.writer))
-                hello = await self.request("hello", token=self.token, version=1, features=["reading_batches"])
+                hello = await self.request("hello", token=self.token, version=1, features=["reading_batches", *(["performance_diagnostics"] if self.performance else [])])
             required = {"subscribe_append", "ha_selection", "attributes", "set_attribute"}
             if hello.get("version") != 1 or not required.issubset(hello.get("capabilities", [])):
                 raise BridgeError("incompatible_protocol")
@@ -93,6 +104,7 @@ class BridgeClient:
                 raise BridgeError("invalid_server_identity")
             self.capabilities = frozenset(hello["capabilities"])
             self.epoch = hello.get("epoch")
+            self.session_id = hello.get("session_id", self.epoch)
             return hello["server_id"]
         except BaseException:
             await self.close()
@@ -100,6 +112,12 @@ class BridgeClient:
 
     async def close(self):
         """Close the transport and fail outstanding calls."""
+        monitor, self.monitor_task = self.monitor_task, None
+        if monitor is not None:
+            monitor.cancel()
+            await asyncio.wait({monitor})
+            if not monitor.cancelled():
+                monitor.exception()
         heartbeat, self.heartbeat = self.heartbeat, None
         if heartbeat is not None:
             heartbeat.cancel()
@@ -125,13 +143,33 @@ class BridgeClient:
             except OSError:
                 pass
 
+    async def monitor(self):
+        while self.writer is not None and not self.writer.is_closing():
+            expected = asyncio.get_running_loop().time() + 1
+            await asyncio.sleep(1)
+            delay = max(0, asyncio.get_running_loop().time() - expected) * 1000
+            self.performance.add("ha_loop_delay_ms", delay)
+            if self.diagnostic_log:
+                self.diagnostic_log.offer("ha_loop_delay", slow=delay >= 100, duration_ms=round(delay, 3),
+                                      session=self.session_id)
+
     async def keepalive(self):
         """Keep the writer responsive while independent synchronization awaits data."""
         try:
             while self.writer is not None and not self.writer.is_closing():
                 await asyncio.sleep(15)
-                if asyncio.get_running_loop().time() - self.last_request >= 15:
-                    await self.request("ping")
+                now = asyncio.get_running_loop().time()
+                if now - self.last_request >= 15 or (self.performance and now - self.last_latency_ping >= 30):
+                    self.last_latency_ping = now
+                    fields = {}
+                    if self.performance:
+                        metrics = self.performance.snapshot()["metrics"]
+                        fields["ha_started_at"] = self.performance.started_at
+                        fields["ha_latency"] = {key: value for key, value in metrics.items() if key in {
+                            "ping_rtt_ms", "request_rtt_ms", "transport_wait_ms", "ha_loop_delay_ms", "ha_write_wait_ms"}}
+                    await self.request("ping", **fields)
+                if self.performance and self.diagnostic_listener:
+                    self.diagnostic_listener()
         except (OSError, TimeoutError, BridgeError) as err:
             self.read_error = err
             if self.writer is not None:
@@ -148,20 +186,58 @@ class BridgeClient:
             raise BridgeError("frame_too_large")
         future = asyncio.get_running_loop().create_future()
         self.pending[request_id] = future
+        started = asyncio.get_running_loop().time()
+        write_wait_ms = None
         try:
             async with asyncio.timeout(TIMEOUT):
                 self.last_request = asyncio.get_running_loop().time()
                 self.writer.write(payload)
+                if self.performance:
+                    self.performance.add("tx_frames", 1)
+                    self.performance.add("tx_bytes", len(payload))
                 self.frames["tx:" + operation] += 1
                 self.bytes["tx:" + operation] += len(payload)
                 await self.writer.drain()
+                if self.performance:
+                    write_wait_ms = round((asyncio.get_running_loop().time() - started) * 1000, 3)
+                    self.performance.add("ha_write_wait_ms", write_wait_ms)
                 reply = await future
+        except TimeoutError:
+            if self.performance:
+                self.performance.add("timeouts", 1)
+            if self.diagnostic_log:
+                self.diagnostic_log.offer("timeout", slow=True, session=self.session_id, request=request_id,
+                                          operation=operation, device=fields.get("device"),
+                                          duration_ms=round((asyncio.get_running_loop().time() - started) * 1000, 3), write_wait_ms=write_wait_ms)
+            _LOGGER.warning("Bridge %s:%s request timed out op=%s id=%s device=%s elapsed_ms=%.0f pending=%d",
+                            self.host, self.port, operation, request_id, fields.get("device", "-"),
+                            (asyncio.get_running_loop().time() - started) * 1000, len(self.pending))
+            _LOGGER.debug("Bridge request timeout traceback", exc_info=True)
+            raise
         finally:
             self.pending.pop(request_id, None)
             if not future.done():
                 future.cancel()
             elif not future.cancelled():
                 future.exception()
+        if self.performance:
+            elapsed_ms = (asyncio.get_running_loop().time() - started) * 1000
+            self.performance.add("request_rtt_ms", elapsed_ms)
+            # The operation set is protocol-defined; never use device names as metric keys.
+            if operation in {"ping", "describe", "subscribe", "subscribe_more", "list", "execute", "invoke", "attributes", "edit_attribute"}:
+                self.performance.add(operation + "_rtt_ms", elapsed_ms)
+            timing = reply.get("_timing_ms")
+            if isinstance(timing, (int, float)) and 0 <= timing <= elapsed_ms:
+                self.performance.add("fhem_processing_ms", timing)
+                self.performance.add("transport_wait_ms", elapsed_ms - timing)
+            if operation == "ping":
+                self.remote_performance = reply.get("_performance", {"enabled": False})
+        if self.diagnostic_log:
+            elapsed_ms = (asyncio.get_running_loop().time() - started) * 1000
+            self.diagnostic_log.offer("request", slow=elapsed_ms >= 250 or not reply.get("ok"), session=reply.get("session_id", self.session_id),
+                                      request=request_id, operation=operation, device=fields.get("device"),
+                                      duration_ms=round(elapsed_ms, 3), write_wait_ms=write_wait_ms, fhem_ms=reply.get("_timing_ms"),
+                                      ok=bool(reply.get("ok")))
         if not reply.get("ok"):
             error = reply.get("error", {})
             raise BridgeError(error.get("code", "fhem_error"), error.get("message"))
@@ -180,6 +256,9 @@ class BridgeClient:
                         "reply", "reading", "readings", "event", "snapshot", "snapshot_end", "catalog_changed",
                         "config_status", "log", "reading_gap"}:
                     kind = "unknown"
+                if self.performance:
+                    self.performance.add("rx_frames", 1)
+                    self.performance.add("rx_bytes", len(line))
                 self.frames["rx:" + kind] += 1
                 self.bytes["rx:" + kind] += len(line)
                 if "id" in frame:
@@ -215,7 +294,7 @@ class BridgeClient:
                 if profile.get("unchanged") and previous:
                     profiles[device] = previous
                     continue
-                model_reading = {"CUL_WS": "DEVTYPE", "ESA2000": "type"}.get(profile.get("type"))
+                model_reading = {"CUL_WS": "DEVTYPE", "ESA2000": "type", "TSESA": "type"}.get(profile.get("type"))
                 if (model_reading and not profile["attributes"].get("model") and model_reading in profile["readings"]):
                     await self._read_telegram_model(device, profile, model_reading)
             except (BridgeError, TimeoutError) as err:

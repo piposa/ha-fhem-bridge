@@ -1067,45 +1067,73 @@ class FhemBridgeDevicePanel extends HTMLElement {
       const keys = devices.map(({key}) => key);
       const loading = make("p", tr("HA lädt die importierten Geräte …", "HA is loading the imported devices …"), body);
       loading.setAttribute("role", "status");
-      let ready = {};
-      try {
-        for (let attempt = 0; attempt < 60 && main.isConnected; attempt++) {
-          ready = await api("devices", {keys});
-          if (!main.isConnected) return;
+      const progress = make("p", "", body);
+      const delayed = make("p", "", body);
+      const list = make("ul", undefined, body);
+      const actions = make("div", undefined, body);
+      actions.className = "import-toolbar";
+      let cancelled = false;
+      action(tr("Weitere Geräte importieren", "Import more devices"), actions, () => {
+        cancelled = true;
+        restart();
+      });
+      link(tr("Zur Bridge-Übersicht", "Back to bridge overview"), bridgeUrl, actions);
+      const started = Date.now();
+      let lastList = "";
+      const phases = {
+        waiting: tr("Warte auf Neuladen", "Waiting for reload"),
+        connection: tr("Verbindung herstellen", "Connecting"),
+        profiles: tr("Geräteprofile abgleichen", "Loading device profiles"),
+        templates: tr("Vorlagen auflösen", "Resolving templates"),
+        subscriptions: tr("Readings abonnieren", "Subscribing to readings"),
+        entities: tr("HA-Entitäten bereitstellen", "Creating HA entities"),
+        ready: tr("HA-Geräte bereitstellen", "Registering HA devices"),
+      };
+      loading.textContent = tr(`${keys.length} Geräte/Gruppen gespeichert. Bereitstellung läuft …`,
+                               `${keys.length} devices/groups saved. Loading …`);
+      // Continue observation while this view is open; no second import or reload.
+      while (main.isConnected && !cancelled) {
+        try {
+          const result = await api("import_status", {keys});
+          if (!main.isConnected || cancelled) return;
+          const ready = result.devices;
+          const failures = Object.entries(result.failed ?? {});
+          progress.textContent = (phases[result.phase] ?? phases.waiting) + " · " + tr(
+            `${result.ready}/${keys.length} Geräte/Gruppen bereit · ${result.active_definitions}/${result.definitions} FHEM-Definitionen aktiv`,
+            `${result.ready}/${keys.length} devices/groups ready · ${result.active_definitions}/${result.definitions} FHEM definitions active`);
+          const signature = JSON.stringify([ready, failures]);
+          if (signature !== lastList) {
+            lastList = signature;
+            list.replaceChildren();
+            for (const {key, name} of devices) {
+              if (ready[key]) link(name, "/config/devices/device/" + encodeURIComponent(ready[key].id), make("li", undefined, list));
+            }
+            for (const [source, reason] of failures) {
+              make("li", (definitions.get(source)?.alias || definitions.get(source)?.name || source) + " · " + reason, list);
+            }
+          }
           if (keys.every((key) => ready[key])) {
+            loading.textContent = tr("Import abgeschlossen.", "Import complete.");
             if (target === "overview") return navigate(bridgeUrl);
             if (target === "more") return await restart();
             if (target === "device") return navigate("/config/devices/device/" + encodeURIComponent(ready[keys[0]].id));
             if (target === "customize") return navigate("/fhem-bridge-device?device=" + encodeURIComponent(ready[keys[0]].identifier));
             if (target === "group") return await openImportedGroup(devices);
-            break;
+            action(tr("Importierte Geräte gruppieren", "Group imported devices"), actions, () => openImportedGroup(devices));
+            return;
           }
-          await new Promise((resolve) => setTimeout(resolve, 500));
+          delayed.textContent = result.connection_error
+            ? tr("Verbindungsfehler: ", "Connection error: ") + result.connection_error
+            : failures.length ? tr("Einzelne Definitionen konnten nicht geladen werden. Die Prüfung läuft weiter.",
+                                   "Some definitions could not be loaded. Checking continues.")
+            : Date.now() - started >= 120000 ? tr("Die Bereitstellung dauert länger. Die Prüfung läuft automatisch weiter.",
+                                                 "Loading is taking longer. Checking continues automatically.") : "";
+        } catch (error) {
+          if (!main.isConnected || cancelled) return;
+          delayed.textContent = tr("Statusabfrage fehlgeschlagen; erneuter Versuch: ", "Status check failed; retrying: ") + error.message;
         }
-      } catch (error) {
-        if (main.isConnected) showError(error);
+        await new Promise((resolve) => setTimeout(resolve, Date.now() - started < 30000 ? 1000 : 3000));
       }
-      if (!main.isConnected) return;
-      loading.remove();
-      const list = make("ul", undefined, body);
-      for (const {key, name} of devices) {
-        const item = make("li", undefined, list);
-        if (ready[key]) link(name, "/config/devices/device/" + encodeURIComponent(ready[key].id), item);
-        else make("span", name + " · " + tr("noch nicht verfügbar", "not yet available"), item);
-      }
-      const actions = make("div", undefined, body);
-      actions.className = "import-toolbar";
-      if (keys.every((key) => ready[key])) action(tr("Importierte Geräte gruppieren", "Group imported devices"), actions,
-        () => openImportedGroup(devices));
-      action(tr("Weitere Geräte importieren", "Import more devices"), actions, restart, true);
-      if (keys.some((key) => !ready[key])) {
-        if (!status.textContent) {
-          status.textContent = tr("Import gespeichert. HA hat noch nicht alle Geräte geladen.",
-                                  "Import saved. HA has not finished loading all devices.");
-        }
-        action(tr("Erneut prüfen", "Check again"), actions, () => complete(devices, target));
-      }
-      link(tr("Zur Bridge-Übersicht", "Back to bridge overview"), bridgeUrl, actions);
     };
 
     const groupMode = this.importDialog?.mode === "group";

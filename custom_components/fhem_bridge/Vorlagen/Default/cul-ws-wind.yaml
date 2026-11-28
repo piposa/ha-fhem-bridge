@@ -2,9 +2,12 @@ schema: 1
 key: cul-ws-wind
 name: CUL_WS Windsensor
 origin: default
-version: 2026-11-16T16:00:00Z-01
+version: 2026-11-28T02:00:00Z-01
 match:
 - type: CUL_WS
+  models:
+  - Wind
+- type: TSCUL_WS
   models:
   - Wind
 default_role: weather

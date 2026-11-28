@@ -8,7 +8,12 @@
           "host": "Host",
           "port": "TLS-Port",
           "token": "Bridge-Token",
-          "name": "Bridge-Name (optional)"
+          "name": "Bridge-Name (optional)",
+          "performance_diagnostics": "Leistungsdiagnose aktivieren",
+          "diagnostic_log_mode": "Diagnosedatei"
+        },
+        "data_description": {
+          "diagnostic_log_mode": "Lokal, maximal 16 MiB je Bridge. Dateiaufzeichnung aktiviert die benötigten Messungen ebenfalls. Keine Reading-Inhalte oder Befehlsargumente."
         }
       },
       "confirm_certificate": {
@@ -72,9 +77,14 @@
           "host": "FHEM-Adresse",
           "port": "Port",
           "token": "Secret",
-          "name": "Bridge-Name"
+          "name": "Bridge-Name",
+          "performance_diagnostics": "Leistungsdiagnose aktivieren",
+          "diagnostic_log_mode": "Diagnosedatei"
         },
-        "description": "Leer gelassenes Secret wird aus dem bestehenden Eintrag übernommen. Die Verbindungsprüfung unterbricht die Bridge kurz."
+        "description": "Leer gelassenes Secret wird aus dem bestehenden Eintrag übernommen. Die Verbindungsprüfung unterbricht die Bridge kurz.",
+        "data_description": {
+          "diagnostic_log_mode": "Lokal, maximal 16 MiB je Bridge. Dateiaufzeichnung aktiviert die benötigten Messungen ebenfalls. Keine Reading-Inhalte oder Befehlsargumente."
+        }
       },
       "connection_certificate": {
         "title": "Zertifikat bestätigen",
@@ -492,6 +502,15 @@
       },
       "output_level_channel": {
         "name": "{channel} · Ausgangspegel"
+      }
+    }
+  },
+  "selector": {
+    "diagnostic_log_mode": {
+      "options": {
+        "off": "Aus",
+        "slow": "Auffälligkeiten und Betriebsübersicht",
+        "all": "Alle Messungen für 30 Minuten"
       }
     }
   }

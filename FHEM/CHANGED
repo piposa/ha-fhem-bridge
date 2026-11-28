@@ -1,3 +1,6 @@
 # New entries first. ASCII only, max. 80 columns; no empty lines.
+ - 2026-11-28 bugfix: HABridge 0.9.47: clarify latency units and timestamps.
+ - 2026-11-27 feature: HABridge 0.9.46: traffic summaries and loss markers.
+ - 2026-11-27 feature: HABridge 0.9.45: bounded latency and JSONL diagnostics.
  - 2026-11-24 bugfix: HABridge update source: add CHANGED and MAINTAINER.txt.
  - 2026-11-24 feature: HABridge 0.9.44: public TCP/TLS update source.

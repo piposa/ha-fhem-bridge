@@ -4,6 +4,10 @@ from asyncio import Lock
 from time import monotonic
 
 from homeassistant.components.button import ButtonEntity
+from homeassistant.const import EntityCategory
+
+from .const import DOMAIN
+from .performance import Performance
 
 from .device_config import add_entities
 from .entity_refresh import managed_entities
@@ -16,6 +20,7 @@ from .templates import COVER_BUTTON_COMMANDS, dimmer_outputs, redundant_button_a
 async def async_setup_entry(hass, entry, async_add_entities):
     """Expose approved no-argument actions as buttons."""
     runtime = entry.runtime_data
+    async_add_entities([BridgeDiagnosticsReset(runtime)])
     dimmers = {device for device, _ in dimmer_outputs(runtime)}
     add_entities(entry.runtime_data, async_add_entities, [
         FhemButton(runtime, device, action)
@@ -108,3 +113,29 @@ class PublishedButton(PublishedCommand, ButtonEntity):
             if self._attr_extra_state_attributes.get("status") == "accepted":
                 self._attr_extra_state_attributes.update(self.observation)
                 self.async_write_ha_state()
+
+
+class BridgeDiagnosticsReset(ButtonEntity):
+    """Start a new statistics period, leaving files and the connection intact."""
+
+    _attr_name = "Diagnosestatistik zurücksetzen"
+    _attr_has_entity_name = True
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_icon = "mdi:chart-timeline-variant-shimmer"
+
+    def __init__(self, runtime):
+        self.runtime = runtime
+        self._attr_unique_id = f"bridge-diagnostics-reset:{runtime.entry.unique_id}"
+        self._attr_device_info = {"identifiers": {(DOMAIN, f"bridge-status:{runtime.entry.unique_id}")}}
+
+    @property
+    def available(self):
+        return self.runtime.connected and getattr(self.runtime.client, "performance", None) is not None
+
+    async def async_press(self):
+        runtime = self.runtime
+        await runtime.client.request("ping", reset_diagnostics=True)
+        runtime.performance = runtime.client.performance = Performance()
+        if runtime.diagnostic_log:
+            runtime.diagnostic_log.offer("statistics_reset", slow=True, session=runtime.client.session_id)
+        runtime._notify_source(f"bridge-performance:{runtime.entry.unique_id}")
