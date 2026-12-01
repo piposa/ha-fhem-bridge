@@ -3,6 +3,7 @@
 import asyncio
 import base64
 from collections import defaultdict
+from copy import deepcopy
 from contextlib import suppress
 from datetime import UTC, datetime
 from itertools import batched
@@ -19,6 +20,7 @@ from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import label_registry as lr
+from homeassistant.helpers.storage import Store
 
 from .calculator import calculator_attributes
 from .client import FRAME_LIMIT, BridgeClient, BridgeError
@@ -46,10 +48,16 @@ READINGS_PER_BATCH = 64
 LEGACY_READING_LIMIT = 128
 
 
+def diagnostic_settings(data):
+    """Return the effective settings while keeping the saved file preference."""
+    enabled = bool(data.get("performance_diagnostics", False))
+    return enabled, data.get("diagnostic_log_mode", "off") if enabled else "off"
+
+
 def make_client(data, push=None):
     """Create a transport for a configured endpoint."""
     return BridgeClient(data["host"], data["port"], data["token"], data.get(CONF_FINGERPRINT, ""), push,
-                        diagnostics=data.get("performance_diagnostics", False) or data.get("diagnostic_log_mode", "off") != "off")
+                        diagnostics=diagnostic_settings(data)[0])
 
 
 class Runtime:
@@ -61,7 +69,8 @@ class Runtime:
         self.client = None
         self.diagnostic_log = None
         self.diagnostic_summary = None
-        self.performance = Performance() if (getattr(entry, "data", {}).get("performance_diagnostics", False) or getattr(entry, "data", {}).get("diagnostic_log_mode", "off") != "off") else None
+        diagnostics_enabled, self.diagnostic_log_mode = diagnostic_settings(getattr(entry, "data", {}))
+        self.performance = Performance() if diagnostics_enabled else None
         self.task = None
         options = settings(entry)
         self.loaded_settings = options
@@ -93,6 +102,9 @@ class Runtime:
         self.device_catalog_epochs = {}
         self.inventory_epoch = 0
         self.profile_epoch = None
+        self.reload_profiles = None
+        self.profile_store = Store(hass, 1, f"fhem_bridge.{entry.entry_id}.profiles", private=True,
+                                   atomic_writes=True, serialize_in_event_loop=False)
         self.inventory_cache = None
         self.inventory_lock = asyncio.Lock()
         self.sync_lock = asyncio.Lock()
@@ -130,7 +142,7 @@ class Runtime:
         self.config_notification_context = None
 
     def _start_diagnostic_log(self):
-        mode = self.entry.data.get("diagnostic_log_mode", "off")
+        mode = self.diagnostic_log_mode
         if mode != "off":
             self.diagnostic_log = DiagnosticLog.start(
                 self.hass.config.path("fhem_bridge_diagnostics", self.entry.entry_id + ".jsonl"), mode)
@@ -174,16 +186,40 @@ class Runtime:
     async def start(self):
         """Load profiles before the entity platforms start."""
         self._start_diagnostic_log()
+        try:
+            cached = await self.profile_store.async_load() if self.reload_profiles is None else None
+            if (isinstance(cached, dict) and cached.get("schema") == 1
+                    and cached.get("server") == self.entry.unique_id and isinstance(cached.get("epoch"), str)
+                    and isinstance(cached.get("profiles"), dict)
+                    and all(isinstance(p, dict) and {"revision", "reading_schema", "device_instance", "name", "type", "readings", "actions", "attributes", "events"} <= p.keys()
+                            and isinstance(p["name"], str) and isinstance(p["type"], str)
+                            and isinstance(p["readings"], list) and all(isinstance(r, str) for r in p["readings"])
+                            and isinstance(p["actions"], dict) and isinstance(p["attributes"], dict)
+                            and isinstance(p["reading_schema"], str) and isinstance(p["device_instance"], str)
+                            for p in cached["profiles"].values())):
+                self.reload_profiles = (cached["epoch"], cached["profiles"])
+        except (OSError, ValueError, TypeError, HomeAssistantError):
+            _LOGGER.warning("Could not load profile cache; requesting fresh FHEM profiles", exc_info=True)
         for phase, operation in (("templates", self.publications.load), ("initial_sync", self._connect)):
             started = monotonic()
             _SETUP_LOGGER.debug("Bridge %s setup phase=%s started", self.entry.entry_id, phase)
             try:
-                await operation()
+                details = await operation()
             finally:
                 elapsed = (monotonic() - started) * 1000
                 log = _SETUP_LOGGER.warning if elapsed >= 3000 else _SETUP_LOGGER.debug
                 log("Bridge %s setup phase=%s finished after %.0f ms",
                     self.entry.entry_id, phase, elapsed)
+            if phase == "templates":
+                self.log_setup_timing("template_load", elapsed, always_record=True, phases_ms=details)
+
+    def log_setup_timing(self, phase, elapsed_ms, *, always_record=False, **fields):
+        slow = elapsed_ms >= 1000
+        (_SETUP_LOGGER.warning if slow else _SETUP_LOGGER.debug)(
+            "Bridge %s phase=%s duration_ms=%.1f %s", self.entry.entry_id, phase, elapsed_ms, fields)
+        if self.diagnostic_log:
+            self.diagnostic_log.offer("setup_timing", slow=slow or always_record, bridge=self.entry.entry_id,
+                                      phase=phase, duration_ms=round(elapsed_ms, 3), **fields)
 
     def supervise(self):
         """Maintain the session after the platforms have loaded."""
@@ -265,6 +301,9 @@ class Runtime:
             self.catalog_dirty = False
             epoch = getattr(self.client, "epoch", None)
             retained = self.profiles if epoch is not None and epoch == self.profile_epoch else {}
+            reload_profiles, self.reload_profiles = self.reload_profiles, None
+            if reload_profiles and epoch is not None and epoch == reload_profiles[0]:
+                retained = reload_profiles[1]
             if not retained:
                 self.controls_cache.clear()
                 self.invalidate_catalog()
@@ -286,12 +325,13 @@ class Runtime:
             described = monotonic()
             self.sync_phase = "templates"
             for device, profile in profiles.items():
-                if retained.get(device) is not profile:
+                if retained.get(device) is not profile or device not in self.publications.resolved:
                     if error := await self._read_calculator_units(device, profile):
                         failures[device] = error
             units = monotonic()
             changed_profiles = {device: profile for device, profile in profiles.items()
-                                if retained.get(device) is not profile and device not in failures}
+                                if (retained.get(device) is not profile or device not in self.publications.resolved)
+                                and device not in failures}
             for device in self.publications.resolved.keys() - profiles.keys():
                 self.publications.resolved.pop(device)
             if retained:
@@ -319,6 +359,12 @@ class Runtime:
                 "publications": resolved - units, "subscriptions": subscribed - resolved,
                 "entity_updates": monotonic() - subscribed,
             })
+            if epoch is not None:
+                try:
+                    await self.profile_store.async_save({"schema": 1, "server": self.entry.unique_id,
+                                                         "epoch": epoch, "profiles": deepcopy(profiles)})
+                except (OSError, ValueError, TypeError, HomeAssistantError):
+                    _LOGGER.warning("Could not persist FHEM profiles", exc_info=True)
 
     def _log_sync(self, reason, started, phases):
         self.sync_number += 1
@@ -327,6 +373,7 @@ class Runtime:
             self.diagnostic_log.offer("sync", slow=elapsed >= 5, bridge=self.entry.entry_id,
                                       session=self.client.session_id, reason=reason, duration_ms=round(elapsed * 1000, 3),
                                       active=len(self.active), failed=len(self.subscription_errors),
+                                      profile_cache=getattr(self.client, "profile_cache_statistics", None),
                                       phases_ms={name: round(duration * 1000, 3) for name, duration in phases.items()})
         _SYNC_LOGGER.log(
             logging.WARNING if elapsed >= 5 else logging.DEBUG,

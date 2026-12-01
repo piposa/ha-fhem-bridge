@@ -282,18 +282,53 @@ class BridgeClient:
         """Pace FHEM calls that enumerate commands on its main loop."""
         profiles = {}
         writable = set(writable)
-        for device in devices:
-            commands = device in writable
+        self.profile_cache_statistics = {"checked": 0, "reused": 0, "fresh": 0, "batches": 0}
+
+        def fields(device):
             previous = cached.get(device) if cached and "profile_cache" in self.capabilities else None
             validators = {}
             if previous and {"revision", "reading_schema", "device_instance"} <= previous.keys():
                 validators = {"if_revision": previous["revision"], "reading_schema": previous["reading_schema"],
                               "device_instance": previous["device_instance"]}
+            return {"device": device, "commands": device in writable, **validators}
+
+        async def responses():
+            if "describe_many" not in self.capabilities:
+                for device in devices:
+                    yield device, None
+                return
+            devices_list = list(devices)
+            for offset in range(0, len(devices_list), 16):
+                remaining = devices_list[offset:offset + 16]
+                while remaining:
+                    reply = await self.request("describe_many", items=[fields(device) for device in remaining])
+                    self.profile_cache_statistics["batches"] += 1
+                    next_offset = reply.get("next_offset")
+                    count = len(remaining) if next_offset is None else next_offset
+                    if not isinstance(count, int) or not 1 <= count <= len(remaining):
+                        raise BridgeError("bad_request", "Invalid profile batch continuation")
+                    items = reply.get("items", [])
+                    if len(items) != count or [item.get("device") for item in items] != remaining[:count]:
+                        raise BridgeError("bad_request", "Invalid profile batch response")
+                    for device, item in zip(remaining[:count], items, strict=True):
+                        yield device, item
+                    remaining = remaining[count:]
+
+        async for device, response in responses():
+            commands = device in writable
+            previous = cached.get(device) if cached and "profile_cache" in self.capabilities else None
             try:
-                profile = await self.request("describe", device=device, commands=commands, **validators)
+                profile = response if response is not None else await self.request("describe", **fields(device))
+                if profile.get("error"):
+                    raise BridgeError(profile["error"])
+                self.profile_cache_statistics["checked"] += 1
                 if profile.get("unchanged") and previous:
                     profiles[device] = previous
+                    self.profile_cache_statistics["reused"] += 1
                     continue
+                if profile.get("unchanged"):
+                    raise BridgeError("bad_request", "Unchanged profile without a valid local cache")
+                self.profile_cache_statistics["fresh"] += 1
                 model_reading = {"CUL_WS": "DEVTYPE", "ESA2000": "type", "TSESA": "type"}.get(profile.get("type"))
                 if (model_reading and not profile["attributes"].get("model") and model_reading in profile["readings"]):
                     await self._read_telegram_model(device, profile, model_reading)
@@ -306,7 +341,7 @@ class BridgeClient:
                 failures[device] = str(err) or type(err).__name__
                 continue
             profiles[device] = profile
-            if commands:
+            if commands and "paced_requests" not in self.capabilities:
                 await asyncio.sleep(0.01)
         return profiles
 

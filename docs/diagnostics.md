@@ -32,10 +32,27 @@ Die Attributänderungen gelten ohne Neustart. Das Attribut `all` bleibt in der
 Konfiguration stehen; der tatsächlich aktive Modus steht in `get latency`.
 
 In HA: **FHEM Bridge → Zahnrad → Verbindung konfigurieren**. Dort Statistik und
-Diagnosedatei wählen. Das Speichern kann den betroffenen Hub neu laden. Die
+Diagnosedatei wählen. **Leistungsdiagnose** ist der Hauptschalter pro HA-Hub.
+Aus stoppt die HA-Messungen und das HA-Dateilog. Der gewählte Dateimodus bleibt
+gespeichert und gilt beim Wiedereinschalten wieder. Mit aktiver Leistungsdiagnose
+und Dateimodus `off` werden nur Statistiken geführt. Die vorhandene Datei bleibt
+erhalten. Das Speichern kann den betroffenen Hub neu laden. Die
 Entität **Leistungsdiagnose** zeigt die letzte Ping-Antwortzeit und die
 Zusammenfassungen in ihren Attributen. Der Diagnosedownload enthält sie ebenfalls.
 Die großen Statistikattribute werden nicht in die Recorder-Historie übernommen.
+
+HA protokolliert die Verarbeitung des Bridge-Menüs, des Verbindungsformulars
+und des Speicherns als getrennte `setup_timing`-Ereignisse. Ein durch geänderte
+Verbindungseinstellungen ausgelöstes Neuladen trennt die Zeit vor dem Setup
+(einschließlich Entladen) vom eigentlichen Setup. Die Vorlagenphase unterscheidet
+mitgelieferte Vorlagen, Arbeitsdateien, Abgleich, Wartezeit rund um den
+Executor-Aufruf sowie das Laden und Migrieren gespeicherter Regeln.
+Bei aktivem Dateilog stehen die Dialogzeiten auch im Modus `slow` in der
+Datei. Ohne Dateilog sind kurze Zeiten im Debug-Log von
+`custom_components.fhem_bridge.config_flow.diagnostics` sichtbar.
+Die Dialogzeiten beginnen beim Eintritt in den HA-Handler und enden mit
+dessen Ergebnis. Browser-Rendering und die Wartezeit vor dem Handler sind
+darin nicht enthalten.
 
 ## Messgrößen und Aussage
 

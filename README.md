@@ -8,8 +8,8 @@
 
 | Bestandteil | Stand |
 | --- | --- |
-| HA-Integration | **0.9.73 · Vorabversion** |
-| FHEM-Modul HABridge | **0.9.47** |
+| HA-Integration | **0.9.80 · Vorabversion** |
+| FHEM-Modul HABridge | **0.9.48** |
 | Home Assistant | **2026.11 oder neuer** |
 | Verbindung | Lokales TCP mit TLS und gemeinsamem Secret |
 
@@ -320,3 +320,32 @@ Keine Secrets, Zertifikatschlüssel oder vollständigen privaten FHEM-Konfigurat
 <sub>[MIT-Lizenz](LICENSE) · Mit Unterstützung von OpenAI Codex entwickelt.</sub>
 
 CUL_EM und TSCUL_EM verwenden gemeinsame EMEM-/EMWZ-/EMGZ-Vorlagen über das FHEM-Attribut `model`. Stromzähler liefern kumulierte Energie in kWh und Leistung in kW. TSCUL_EM verwendet für die Leistung `last5Min` (5-Minuten-Mittel). Auch TSCUL_WS, TSCUL_TX, TSESA, TSHMS und TSKS300 werden durch passende Vorlagen unterstützt.
+
+## Startcache und manuelle Vorlagenprüfung
+
+Ab HA 0.9.80 werden vorbereitete Standardvorlagen mitgeliefert. Beide Hubs
+verwenden diese gemeinsame Grundlage. Eigene Arbeitsvorlagen bleiben getrennt.
+Beim normalen Start werden keine YAML-Verzeichnisse durchsucht oder gehasht.
+Fehlt ein gültiger Vorlagencache, wird er einmal neu aufgebaut.
+
+Unter **FHEM Bridge → Konfigurieren → Vorlagencache** stehen zwei Aktionen:
+
+- **Vorlagen auf Änderungen prüfen** vergleicht die Dateiinhalte per Hash,
+  einschließlich neuer, gelöschter und umbenannter Dateien. Es übernimmt keine
+  Änderungen. Der Zeitpunkt der letzten Prüfung und des Aufbaus wird angezeigt.
+- **Vorlagencache neu aufbauen** validiert die YAML-Dateien und übernimmt gültige
+  Änderungen für den Hub. Bei Dateifehlern bleibt der bisherige Cache erhalten.
+
+Änderungen über die Vorlagenverwaltung aktualisieren den Cache automatisch.
+Direkte Dateiänderungen werden bewusst erst nach manuellem Neuaufbau aktiv.
+Eine neue Bridge-Version oder ein unlesbarer Cache erzwingt einen Neuaufbau.
+
+Geräteprofile werden zusätzlich dauerhaft über die HA-Speicherverwaltung
+abgelegt. Sie enthalten keine aktuellen Reading-Werte und ersetzen keinen
+frischen Snapshot. FHEM prüft die gespeicherten Profile vor der Verwendung nach
+Serverlaufzeit, Geräteinstanz, Metadatenrevision und Reading-Schema.
+Mit HABridge 0.9.48 werden bis zu 16 Profile gesammelt geprüft. Die Bearbeitung
+wird zwischen Geräten an die FHEM-Hauptschleife zurückgegeben; große Antworten
+werden unterhalb des Nachrichtenlimits geteilt. Ältere Module verwenden weiter
+Einzelabrufe. Der Diagnose-Download zeigt geprüfte, wiederverwendete und frisch
+geladene Profile sowie die Anzahl der Batch-Anfragen.

@@ -24,7 +24,7 @@ use Time::HiRes qw(gettimeofday clock_gettime CLOCK_MONOTONIC);
 our ($readingFnAttributes, @structChangeHist, %defs, %attr, %modules, %selectlist, %logInform, $init_done, $unicodeEncoding);
 
 use constant {
-    HAB_MODULE_VERSION => '0.9.47',
+    HAB_MODULE_VERSION => '0.9.48',
     HAB_FRAME_LIMIT => 65536,
     HAB_QUEUE_LIMIT => 262144,
     HAB_IO_BUDGET   => 8192,
@@ -32,7 +32,7 @@ use constant {
     HAB_GROUP_LIMIT => 128,
     HAB_REQUEST_YIELD => 0.010,
     HAB_SLOW_REQUEST => 0.050,
-    HAB_STARTUP_SET_LIMIT => 128,
+    HAB_STARTUP_SET_LIMIT => 512,
 };
 
 my $hab_json = JSON::PP->new->utf8->max_depth(12)->max_size(HAB_FRAME_LIMIT);
@@ -875,6 +875,7 @@ sub HABridge_Close {
     my ($client, $reason, $error, $detail) = @_;
     return unless defined delete $client->{FD};
     delete $client->{attribute_upload};
+    delete $client->{describe_job};
     delete $selectlist{$client->{key}};
     my $writer = delete $selectlist{"$client->{key}:write"};
     delete $writer->{FD} if $writer;
@@ -1305,7 +1306,7 @@ sub HABridge_Request {
         $client->{session_id} = $state->{epoch} . ':' . ($state->{connections} // 0);
         return HABridge_Reply($client, $request, session_id => $client->{session_id}, version => 1, server_id => $state->{server_id},
             epoch => $state->{epoch},
-            capabilities => [qw(list describe read subscribe subscribe_append subscribe_more subscription_delta catalog_scope reading_batches config_status_push profile_cache attribute_values ha_selection invoke attributes set_attribute device_controls reading_filter device_logs ping paced_requests attribute_editor config_save performance_diagnostics)]);
+            capabilities => [qw(list describe describe_many read subscribe subscribe_append subscribe_more subscription_delta catalog_scope reading_batches config_status_push profile_cache attribute_values ha_selection invoke attributes set_attribute device_controls reading_filter device_logs ping paced_requests attribute_editor config_save performance_diagnostics)]);
     }
     if ($op eq 'ping') {
         if ($client->{performance_diagnostics} && $request->{reset_diagnostics}) {
@@ -1339,8 +1340,9 @@ sub HABridge_Request {
         if $op eq 'config_status' || $op eq 'config_save';
     return HABridge_Unsubscribe($client, $request) if $op eq 'unsubscribe';
     return HABridge_Error($client, $request, 'bad_request')
-        unless $op =~ /\A(?:list|describe|read|subscribe|subscribe_more|invoke|attributes|set_attribute|device_controls|execute|edit_attribute|attribute_values|attribute_list|attribute_begin|attribute_chunk|attribute_finish|attribute_abort)\z/;
+        unless $op =~ /\A(?:list|describe|describe_many|read|subscribe|subscribe_more|invoke|attributes|set_attribute|device_controls|execute|edit_attribute|attribute_values|attribute_list|attribute_begin|attribute_chunk|attribute_finish|attribute_abort)\z/;
     HABridge_Index($state);
+    return HABridge_DescribeMany($client, $request) if $op eq 'describe_many';
 
     if ($op eq 'list') {
         my $offset = $request->{offset} // 0;
@@ -1393,40 +1395,7 @@ sub HABridge_Request {
     return HABridge_SubscribeMore($client, $request, $device) if $op eq 'subscribe_more';
     return HABridge_Controls($client, $request, $device, $state) if $op eq 'device_controls';
     if ($op eq 'describe') {
-        my $instance = sha256_hex(join(':', $state->{epoch} // '', $device->{NR} // '', refaddr($device)));
-        my $revision = HABridge_DeviceRevision($state, $device);
-        my $sets;
-        if (HABridge_Number($request->{if_revision}) && $request->{if_revision} == $revision) {
-            my $reading_schema = sha256_hex(encode('UTF-8', join("\0", sort keys %{$device->{READINGS} // {}})));
-            if (($request->{reading_schema} // '') eq $reading_schema &&
-                    ($request->{device_instance} // '') eq $instance &&
-                    !HABridge_ModelReading($device)) {
-                return HABridge_Reply($client, $request, unchanged => JSON::PP::true);
-            }
-        }
-        if ($request->{commands}) {
-            $sets = eval { getAllSets($device->{NAME}) } // '';
-            HABridge_RememberStartupSets($client, $device, $state, $sets) unless $@;
-        }
-        my $profile = HABridge_Profile($device, $sets);
-        my %actions = map {
-            $_ => $profile->{actions}{$_}{arguments} ? {type => 'arguments'} : {}
-        } keys %{$profile->{actions}};
-        my %group = HABridge_Group($device, $state);
-        my $parent = $device->{TYPE} eq 'CUL_HM' && $group{group}
-            ? HABridge_Resolve($state, $group{group}) : undef;
-        my $model = $parent ? HABridge_Text($attr{$parent->{NAME}}{model}, 128) : undef;
-        if ($device->{TYPE} =~ /\A(?:HMCCUCHN|HMCCUDEV)\z/) {
-            $model = HABridge_Text($device->{ccutype}, 128);
-        }
-        return HABridge_Reply($client, $request, device => $device->{FUUID},
-            name => $device->{NAME}, type => $device->{TYPE},
-            attributes => HABridge_Attributes($device),
-            (defined($model) ? (device_model => $model) : ()),
-            attribute_names => $profile->{attribute_names}, device_instance => $instance,
-            reading_schema => sha256_hex(encode('UTF-8', join("\0", @{$profile->{readings}}))),
-            revision => HABridge_DeviceRevision($state, $device),
-            readings => $profile->{readings}, events => $profile->{events}, actions => \%actions);
+        return HABridge_Reply($client, $request, %{HABridge_Describe($client, $request, $device, $state)});
     }
     if ($op eq 'attribute_values') {
         my $names = $request->{attributes};
@@ -1459,6 +1428,84 @@ sub HABridge_Request {
     return HABridge_Invoke($client, $request, $device);
 }
 
+sub HABridge_Describe {
+    my ($client, $request, $device, $state) = @_;
+    my $instance = sha256_hex(join(':', $state->{epoch} // '', $device->{NR} // '', refaddr($device)));
+    my $revision = HABridge_DeviceRevision($state, $device);
+    my $sets;
+    if (HABridge_Number($request->{if_revision}) && $request->{if_revision} == $revision) {
+        my $reading_schema = sha256_hex(encode('UTF-8', join("\0", sort keys %{$device->{READINGS} // {}})));
+        if (($request->{reading_schema} // '') eq $reading_schema &&
+                ($request->{device_instance} // '') eq $instance &&
+                !HABridge_ModelReading($device)) {
+            return {unchanged => JSON::PP::true};
+        }
+    }
+    if ($request->{commands}) {
+        $sets = eval { getAllSets($device->{NAME}) } // '';
+        HABridge_RememberStartupSets($client, $device, $state, $sets) unless $@;
+    }
+    my $profile = HABridge_Profile($device, $sets);
+    my %actions = map {
+        $_ => $profile->{actions}{$_}{arguments} ? {type => 'arguments'} : {}
+    } keys %{$profile->{actions}};
+    my %group = HABridge_Group($device, $state);
+    my $parent = $device->{TYPE} eq 'CUL_HM' && $group{group}
+        ? HABridge_Resolve($state, $group{group}) : undef;
+    my $model = $parent ? HABridge_Text($attr{$parent->{NAME}}{model}, 128) : undef;
+    if ($device->{TYPE} =~ /\A(?:HMCCUCHN|HMCCUDEV)\z/) {
+        $model = HABridge_Text($device->{ccutype}, 128);
+    }
+    return {device => $device->{FUUID},
+        name => $device->{NAME}, type => $device->{TYPE},
+        attributes => HABridge_Attributes($device),
+        (defined($model) ? (device_model => $model) : ()),
+        attribute_names => $profile->{attribute_names}, device_instance => $instance,
+        reading_schema => sha256_hex(encode('UTF-8', join("\0", @{$profile->{readings}}))),
+        revision => HABridge_DeviceRevision($state, $device),
+        readings => $profile->{readings}, events => $profile->{events}, actions => \%actions};
+}
+
+sub HABridge_DescribeMany {
+    my ($client, $request) = @_;
+    my $items = $request->{items};
+    return HABridge_Error($client, $request, 'bad_request') unless ref($items) eq 'ARRAY' &&
+        @$items && @$items <= 16 && !grep { ref($_) ne 'HASH' || !HABridge_Token($_->{device}) ||
+            ref($_->{commands}) && !JSON::PP::is_bool($_->{commands}) } @$items;
+    return HABridge_Error($client, $request, 'busy') if $client->{describe_job};
+    $client->{describe_job} = {request => $request, offset => 0, items => [], bytes => 0};
+    HABridge_DescribeNext($client);
+}
+
+sub HABridge_DescribeNext {
+    my ($client) = @_;
+    my $job = $client->{describe_job} or return;
+    if (!defined $client->{FD}) { delete $client->{describe_job}; return; }
+    my $state = $client->{bridge}{helper}{hab};
+    my $requests = $job->{request}{items};
+    my $start = clock_gettime(CLOCK_MONOTONIC);
+    my $count = 0;
+    while ($job->{offset} < @$requests) {
+        my $request = $requests->[$job->{offset}];
+        my $device = HABridge_Resolve($state, $request->{device});
+        my $result = $device ? HABridge_Describe($client, $request, $device, $state) : {error => 'not_allowed'};
+        $result = {device => $request->{device}, %$result};
+        my $size = length($hab_json->encode($result)) + 1;
+        last if @{$job->{items}} && $job->{bytes} + $size > HAB_FRAME_LIMIT - 2048;
+        $result = {device => $request->{device}, error => 'limit_exceeded'} if $size > HAB_FRAME_LIMIT - 2048;
+        push @{$job->{items}}, $result;
+        $job->{bytes} += $size;
+        $job->{offset}++;
+        if ($job->{offset} < @$requests && (++$count >= 4 || clock_gettime(CLOCK_MONOTONIC) - $start >= 0.005)) {
+            InternalTimer(gettimeofday() + 0.001, 'HABridge_DescribeNext', $client, 0);
+            return;
+        }
+    }
+    delete $client->{describe_job};
+    return HABridge_Reply($client, $job->{request}, items => $job->{items},
+        next_offset => $job->{offset} < @$requests ? $job->{offset} : undef);
+}
+
 sub HABridge_DeviceRevision {
     my ($state, $device) = @_;
     my $floor = $state->{metadata_floor} // $state->{revision};
@@ -1481,7 +1528,7 @@ sub HABridge_RememberStartupSets {
         my ($oldest) = sort { $cache->{$a}{until} <=> $cache->{$b}{until} } keys %$cache;
         delete $cache->{$oldest};
     }
-    $cache->{$id} = {raw => $raw, revision => HABridge_DeviceRevision($state, $device), ref => refaddr($device), until => $now + 8};
+    $cache->{$id} = {raw => $raw, revision => HABridge_DeviceRevision($state, $device), ref => refaddr($device), until => $now + 60};
 }
 
 sub HABridge_TakeStartupSets {

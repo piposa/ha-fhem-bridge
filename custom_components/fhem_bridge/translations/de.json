@@ -13,7 +13,7 @@
           "diagnostic_log_mode": "Diagnosedatei"
         },
         "data_description": {
-          "diagnostic_log_mode": "Lokal, maximal 16 MiB je Bridge. Dateiaufzeichnung aktiviert die benötigten Messungen ebenfalls. Keine Reading-Inhalte oder Befehlsargumente."
+          "diagnostic_log_mode": "Lokal, maximal 16 MiB je Bridge. Wird nur bei eingeschalteter Leistungsdiagnose geschrieben. Die Auswahl bleibt beim Ausschalten gespeichert. Keine Reading-Inhalte oder Befehlsargumente."
         }
       },
       "confirm_certificate": {
@@ -83,7 +83,7 @@
         },
         "description": "Leer gelassenes Secret wird aus dem bestehenden Eintrag übernommen. Die Verbindungsprüfung unterbricht die Bridge kurz.",
         "data_description": {
-          "diagnostic_log_mode": "Lokal, maximal 16 MiB je Bridge. Dateiaufzeichnung aktiviert die benötigten Messungen ebenfalls. Keine Reading-Inhalte oder Befehlsargumente."
+          "diagnostic_log_mode": "Lokal, maximal 16 MiB je Bridge. Wird nur bei eingeschalteter Leistungsdiagnose geschrieben. Die Auswahl bleibt beim Ausschalten gespeichert. Keine Reading-Inhalte oder Befehlsargumente."
         }
       },
       "connection_certificate": {
@@ -109,54 +109,88 @@
           "init": "Zur Bridge-Konfiguration"
         }
       },
+      "fhem_configuration": {
+        "title": "FHEM-Konfiguration",
+        "description": "[FHEM-Konfiguration →]({url})",
+        "submit": "Zurück zur Bridge"
+      },
+      "manage_templates": {
+        "title": "Vorlagen verwalten",
+        "description": "[Vorlagen verwalten →]({url})",
+        "submit": "Zurück zur Bridge"
+      },
       "init": {
         "title": "FHEM Bridge",
-        "description": "**[FHEM-Konfiguration →]({config_url})**\n\n**[Vorlagen verwalten →]({template_url})**\n\n- Automatisch aktualisiert: **{template_updated}**\n- Neue Standards verfügbar: **{template_pending}**\n- Dateifehler: **{template_errors}**",
+        "description": "- Automatisch aktualisiert: **{template_updated}**\n- Neue Standards verfügbar: **{template_pending}**\n- Dateifehler: **{template_errors}**",
         "menu_options": {
+          "fhem_configuration": "FHEM-Konfiguration",
+          "manage_templates": "Vorlagen verwalten",
           "add_devices": "Geräte importieren",
           "group": "Geräte gruppieren",
           "catalog": "Bereits importierte Geräte",
-          "connection": "Verbindung konfigurieren"
+          "connection": "Verbindung konfigurieren",
+          "template_cache": "Vorlagencache"
         }
       },
       "init_dirty": {
         "title": "FHEM Bridge",
-        "description": "**[FHEM-Konfiguration →]({config_url})**\n\n⚠ Ungespeicherte Änderungen in FHEM.\n\n**[Vorlagen verwalten →]({template_url})**\n\n- Automatisch aktualisiert: **{template_updated}**\n- Neue Standards verfügbar: **{template_pending}**\n- Dateifehler: **{template_errors}**",
+        "description": "⚠ Ungespeicherte Änderungen in FHEM.\n\n- Automatisch aktualisiert: **{template_updated}**\n- Neue Standards verfügbar: **{template_pending}**\n- Dateifehler: **{template_errors}**",
         "menu_options": {
+          "fhem_configuration": "FHEM-Konfiguration",
+          "manage_templates": "Vorlagen verwalten",
           "add_devices": "Geräte importieren",
           "group": "Geräte gruppieren",
           "catalog": "Bereits importierte Geräte",
-          "connection": "Verbindung konfigurieren"
+          "connection": "Verbindung konfigurieren",
+          "template_cache": "Vorlagencache"
         }
       },
       "init_save_error": {
         "title": "FHEM Bridge",
-        "description": "**[FHEM-Konfiguration →]({config_url})**\n\n⚠ FHEM-Konfiguration konnte nicht gespeichert werden.\n\n**[Vorlagen verwalten →]({template_url})**\n\n- Automatisch aktualisiert: **{template_updated}**\n- Neue Standards verfügbar: **{template_pending}**\n- Dateifehler: **{template_errors}**",
+        "description": "⚠ FHEM-Konfiguration konnte nicht gespeichert werden.\n\n- Automatisch aktualisiert: **{template_updated}**\n- Neue Standards verfügbar: **{template_pending}**\n- Dateifehler: **{template_errors}**",
         "menu_options": {
+          "fhem_configuration": "FHEM-Konfiguration",
+          "manage_templates": "Vorlagen verwalten",
           "add_devices": "Geräte importieren",
           "group": "Geräte gruppieren",
           "catalog": "Bereits importierte Geräte",
-          "connection": "Verbindung konfigurieren"
+          "connection": "Verbindung konfigurieren",
+          "template_cache": "Vorlagencache"
         }
       },
       "init_clean": {
         "title": "FHEM Bridge",
-        "description": "**[FHEM-Konfiguration →]({config_url})**\n\nKeine ungespeicherten Änderungen gemeldet.\n\n**[Vorlagen verwalten →]({template_url})**\n\n- Automatisch aktualisiert: **{template_updated}**\n- Neue Standards verfügbar: **{template_pending}**\n- Dateifehler: **{template_errors}**",
+        "description": "Keine ungespeicherten Änderungen gemeldet.\n\n- Automatisch aktualisiert: **{template_updated}**\n- Neue Standards verfügbar: **{template_pending}**\n- Dateifehler: **{template_errors}**",
         "menu_options": {
+          "fhem_configuration": "FHEM-Konfiguration",
+          "manage_templates": "Vorlagen verwalten",
           "add_devices": "Geräte importieren",
           "group": "Geräte gruppieren",
           "catalog": "Bereits importierte Geräte",
-          "connection": "Verbindung konfigurieren"
+          "connection": "Verbindung konfigurieren",
+          "template_cache": "Vorlagencache"
         }
       },
       "init_unknown": {
         "title": "FHEM Bridge",
-        "description": "**[FHEM-Konfiguration →]({config_url})**\n\nFHEM-Speicherstatus nicht verfügbar.\n\n**[Vorlagen verwalten →]({template_url})**\n\n- Automatisch aktualisiert: **{template_updated}**\n- Neue Standards verfügbar: **{template_pending}**\n- Dateifehler: **{template_errors}**",
+        "description": "FHEM-Speicherstatus nicht verfügbar.\n\n- Automatisch aktualisiert: **{template_updated}**\n- Neue Standards verfügbar: **{template_pending}**\n- Dateifehler: **{template_errors}**",
         "menu_options": {
+          "fhem_configuration": "FHEM-Konfiguration",
+          "manage_templates": "Vorlagen verwalten",
           "add_devices": "Geräte importieren",
           "group": "Geräte gruppieren",
           "catalog": "Bereits importierte Geräte",
-          "connection": "Verbindung konfigurieren"
+          "connection": "Verbindung konfigurieren",
+          "template_cache": "Vorlagencache"
+        }
+      },
+      "template_cache": {
+        "title": "Vorlagencache",
+        "description": "Zuletzt geprüft: {checked}\n\nZuletzt aufgebaut: {built}\n\nErgebnis / Anzahl geänderter Dateien: {result}\n\nDie Prüfung verändert keine Vorlagen. Neu aufbauen übernimmt gültige Dateiänderungen; bei Fehlern bleibt der bisherige Cache erhalten.",
+        "menu_options": {
+          "check_template_cache": "Vorlagen auf Änderungen prüfen",
+          "rebuild_template_cache": "Vorlagencache neu aufbauen",
+          "init": "Zurück zur Bridge"
         }
       }
     },
@@ -164,7 +198,6 @@
       "cannot_connect": "Die FHEM Bridge ist nicht erreichbar.",
       "certificate_rejected": "Zertifikat nicht bestätigt.",
       "wrong_bridge": "Die Adresse gehört zu einer anderen Bridge.",
-      "connection_saved": "Verbindung gespeichert. Die Bridge wird neu geladen.",
       "selection_changed": "Der Gerätebestand wurde seit dem Öffnen geändert. Öffne den Import erneut."
     },
     "error": {

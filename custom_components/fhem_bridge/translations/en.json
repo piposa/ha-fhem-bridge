@@ -13,7 +13,7 @@
           "diagnostic_log_mode": "Diagnostic file"
         },
         "data_description": {
-          "diagnostic_log_mode": "Local, at most 16 MiB per bridge. File recording also enables measurements. No reading payloads or command arguments."
+          "diagnostic_log_mode": "Local, at most 16 MiB per bridge. Recording requires performance diagnostics to be enabled. The selected mode is kept when diagnostics are turned off. No reading payloads or command arguments."
         }
       },
       "confirm_certificate": {
@@ -83,7 +83,7 @@
         },
         "description": "Leave the secret empty to keep the existing one. Testing the connection briefly interrupts the bridge.",
         "data_description": {
-          "diagnostic_log_mode": "Local, at most 16 MiB per bridge. File recording also enables measurements. No reading payloads or command arguments."
+          "diagnostic_log_mode": "Local, at most 16 MiB per bridge. Recording requires performance diagnostics to be enabled. The selected mode is kept when diagnostics are turned off. No reading payloads or command arguments."
         }
       },
       "connection_certificate": {
@@ -109,54 +109,88 @@
           "init": "Back to bridge configuration"
         }
       },
+      "fhem_configuration": {
+        "title": "FHEM configuration",
+        "description": "[FHEM configuration →]({url})",
+        "submit": "Back to the bridge"
+      },
+      "manage_templates": {
+        "title": "Manage templates",
+        "description": "[Manage templates →]({url})",
+        "submit": "Back to the bridge"
+      },
       "init": {
         "title": "FHEM Bridge",
-        "description": "**[FHEM configuration →]({config_url})**\n\n**[Manage templates →]({template_url})**\n\n- Updated automatically: **{template_updated}**\n- New defaults available: **{template_pending}**\n- File errors: **{template_errors}**",
+        "description": "- Updated automatically: **{template_updated}**\n- New defaults available: **{template_pending}**\n- File errors: **{template_errors}**",
         "menu_options": {
+          "fhem_configuration": "FHEM configuration",
+          "manage_templates": "Manage templates",
           "add_devices": "Import devices",
           "group": "Group devices",
           "catalog": "Imported devices",
-          "connection": "Configure connection"
+          "connection": "Configure connection",
+          "template_cache": "Template cache"
         }
       },
       "init_dirty": {
         "title": "FHEM Bridge",
-        "description": "**[FHEM configuration →]({config_url})**\n\n⚠ Unsaved changes in FHEM.\n\n**[Manage templates →]({template_url})**\n\n- Updated automatically: **{template_updated}**\n- New defaults available: **{template_pending}**\n- File errors: **{template_errors}**",
+        "description": "⚠ Unsaved changes in FHEM.\n\n- Updated automatically: **{template_updated}**\n- New defaults available: **{template_pending}**\n- File errors: **{template_errors}**",
         "menu_options": {
+          "fhem_configuration": "FHEM configuration",
+          "manage_templates": "Manage templates",
           "add_devices": "Import devices",
           "group": "Group devices",
           "catalog": "Imported devices",
-          "connection": "Configure connection"
+          "connection": "Configure connection",
+          "template_cache": "Template cache"
         }
       },
       "init_save_error": {
         "title": "FHEM Bridge",
-        "description": "**[FHEM configuration →]({config_url})**\n\n⚠ FHEM configuration could not be saved.\n\n**[Manage templates →]({template_url})**\n\n- Updated automatically: **{template_updated}**\n- New defaults available: **{template_pending}**\n- File errors: **{template_errors}**",
+        "description": "⚠ FHEM configuration could not be saved.\n\n- Updated automatically: **{template_updated}**\n- New defaults available: **{template_pending}**\n- File errors: **{template_errors}**",
         "menu_options": {
+          "fhem_configuration": "FHEM configuration",
+          "manage_templates": "Manage templates",
           "add_devices": "Import devices",
           "group": "Group devices",
           "catalog": "Imported devices",
-          "connection": "Configure connection"
+          "connection": "Configure connection",
+          "template_cache": "Template cache"
         }
       },
       "init_clean": {
         "title": "FHEM Bridge",
-        "description": "**[FHEM configuration →]({config_url})**\n\nNo unsaved changes reported.\n\n**[Manage templates →]({template_url})**\n\n- Updated automatically: **{template_updated}**\n- New defaults available: **{template_pending}**\n- File errors: **{template_errors}**",
+        "description": "No unsaved changes reported.\n\n- Updated automatically: **{template_updated}**\n- New defaults available: **{template_pending}**\n- File errors: **{template_errors}**",
         "menu_options": {
+          "fhem_configuration": "FHEM configuration",
+          "manage_templates": "Manage templates",
           "add_devices": "Import devices",
           "group": "Group devices",
           "catalog": "Imported devices",
-          "connection": "Configure connection"
+          "connection": "Configure connection",
+          "template_cache": "Template cache"
         }
       },
       "init_unknown": {
         "title": "FHEM Bridge",
-        "description": "**[FHEM configuration →]({config_url})**\n\nFHEM configuration status is unavailable.\n\n**[Manage templates →]({template_url})**\n\n- Updated automatically: **{template_updated}**\n- New defaults available: **{template_pending}**\n- File errors: **{template_errors}**",
+        "description": "FHEM configuration status is unavailable.\n\n- Updated automatically: **{template_updated}**\n- New defaults available: **{template_pending}**\n- File errors: **{template_errors}**",
         "menu_options": {
+          "fhem_configuration": "FHEM configuration",
+          "manage_templates": "Manage templates",
           "add_devices": "Import devices",
           "group": "Group devices",
           "catalog": "Imported devices",
-          "connection": "Configure connection"
+          "connection": "Configure connection",
+          "template_cache": "Template cache"
+        }
+      },
+      "template_cache": {
+        "title": "Template cache",
+        "description": "Last checked: {checked}\n\nLast built: {built}\n\nResult / number of changed files: {result}\n\nChecking does not apply changes. Rebuilding applies valid file changes; errors preserve the previous cache.",
+        "menu_options": {
+          "check_template_cache": "Check templates for changes",
+          "rebuild_template_cache": "Rebuild template cache",
+          "init": "Back to bridge"
         }
       }
     },
@@ -164,7 +198,6 @@
       "cannot_connect": "The FHEM Bridge is unavailable.",
       "certificate_rejected": "Certificate not confirmed.",
       "wrong_bridge": "This address belongs to another bridge.",
-      "connection_saved": "Connection saved. The bridge is reloading.",
       "selection_changed": "Device selection changed. Reopen the import."
     },
     "error": {

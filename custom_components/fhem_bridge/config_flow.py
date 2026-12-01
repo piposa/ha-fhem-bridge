@@ -5,6 +5,7 @@ import logging
 from time import monotonic
 from contextlib import asynccontextmanager
 from html import escape
+from functools import wraps
 from urllib.parse import urlencode
 
 import voluptuous as vol
@@ -169,9 +170,37 @@ TECHNICAL_TYPES = {
 }
 
 
+def timed_options_step(open_phase, submit_phase=None):
+    """Time server-side dialog steps independently of browser rendering."""
+    def decorate(step):
+        @wraps(step)
+        async def timed(flow, user_input=None):
+            started = monotonic()
+            result = None
+            phase = submit_phase if submit_phase and user_input is not None else open_phase
+            entry = flow.config_entry
+            runtime = getattr(entry, "runtime_data", None)
+            # Keep the backend timing available even if the hub is offline.
+            try:
+                result = await step(flow, user_input)
+                return result
+            finally:
+                elapsed = (monotonic() - started) * 1000
+                outcome = result.get("reason", result.get("type")) if result else "interrupted"
+                if runtime:
+                    runtime.log_setup_timing(phase, elapsed, always_record=True, outcome=outcome)
+                else:
+                    log = _DIAGNOSTICS_LOGGER.warning if elapsed >= 1000 else _DIAGNOSTICS_LOGGER.debug
+                    log("Bridge %s phase=%s duration_ms=%.1f outcome=%s",
+                        entry.entry_id, phase, elapsed, outcome)
+        return timed
+    return decorate
+
+
 class DeviceOptions(config_entries.OptionsFlow):
     """Manage the bridge connection, device inventory and manual grouping."""
 
+    @timed_options_step("options_menu_open")
     async def async_step_init(self, user_input=None):
         self.runtime = getattr(self.config_entry, "runtime_data", None)
         library = self.runtime.publications.library if self.runtime else None
@@ -179,7 +208,7 @@ class DeviceOptions(config_entries.OptionsFlow):
         status = getattr(self.runtime, "config_status", None) if getattr(self.runtime, "connected", False) else None
         status_key = ("save_error" if status.get("save_error") else "dirty" if status.get("dirty") else "clean") if status else "unknown"
         return self.async_show_menu(step_id=f"init_{status_key}",
-                                   menu_options=["add_devices", "group", "catalog", "connection"],
+                                   menu_options=["fhem_configuration", "manage_templates", "add_devices", "group", "catalog", "template_cache", "connection"],
                                    description_placeholders={
                                        "fhem_bridge_import_entry": self.config_entry.entry_id,
                                        "config_url": "/" + PANEL_PATH + "?" + urlencode(
@@ -189,6 +218,53 @@ class DeviceOptions(config_entries.OptionsFlow):
                                        "template_pending": str(len(library.updates) if library else 0),
                                        "template_errors": str(len(library.errors) if library else 0),
                                    })
+
+    async def async_step_fhem_configuration(self, user_input=None):
+        return await self._panel_link("fhem_configuration", {"config": "1"}, user_input)
+
+    async def async_step_manage_templates(self, user_input=None):
+        return await self._panel_link("manage_templates", {}, user_input)
+
+    async def async_step_template_cache(self, user_input=None):
+        runtime = getattr(self.config_entry, "runtime_data", None)
+        if runtime is None:
+            return self.async_abort(reason="cannot_connect")
+        status = runtime.publications.library.cache_status()
+        return self.async_show_menu(step_id="template_cache",
+            menu_options=["check_template_cache", "rebuild_template_cache", "init"],
+            description_placeholders={"checked": status["checked_at"] or "—", "built": status["built_at"] or "—",
+                                      "result": getattr(self, "cache_result", "—")})
+
+    async def async_step_check_template_cache(self, user_input=None):
+        runtime = self.config_entry.runtime_data
+        async with runtime.publications.lock:
+            try:
+                result = await self.hass.async_add_executor_job(runtime.publications.library.check_cache)
+                self.cache_result = str(len(result["changed"])) + " · " + ", ".join(result["changed"][:20])
+            except (OSError, ValueError) as err:
+                self.cache_result = str(err)
+        return await self.async_step_template_cache()
+
+    async def async_step_rebuild_template_cache(self, user_input=None):
+        runtime = self.config_entry.runtime_data
+        publications = runtime.publications
+        try:
+            async with publications.lock:
+                await self.hass.async_add_executor_job(publications.library.rebuild_cache)
+                publications.pending.clear()
+                publications.data = {**publications.data, "templates": publications.library.documents}
+            await runtime.refresh_publications(tuple(runtime.profiles))
+            self.cache_result = "OK"
+        except (OSError, ValueError, HomeAssistantError, BridgeError) as err:
+            self.cache_result = str(err)
+        return await self.async_step_template_cache()
+
+    async def _panel_link(self, step, params, user_input):
+        """Offer a regular link if the frontend module has not loaded yet."""
+        if user_input is not None:
+            return await self.async_step_init()
+        url = "/" + PANEL_PATH + "?" + urlencode({"bridge": self.config_entry.entry_id, **params})
+        return self.async_show_form(step_id=step, description_placeholders={**self.bridge_return(), "url": url})
 
     async def async_step_init_clean(self, user_input=None):
         return await self.async_step_init(user_input)
@@ -272,6 +348,7 @@ class DeviceOptions(config_entries.OptionsFlow):
             return await self.async_step_init()
         return self.async_show_form(step_id="add_devices")
 
+    @timed_options_step("connection_form_open", "connection_form_submit")
     async def async_step_connection(self, user_input=None):
         entry = self.config_entry
         errors = {}
@@ -282,7 +359,7 @@ class DeviceOptions(config_entries.OptionsFlow):
             if (all(self.pending_connection[key] == entry.data[key] for key in ("host", "port", "token"))):
                 self.hass.config_entries.async_update_entry(
                     entry, data=self.pending_connection, title=bridge_title(self.pending_connection))
-                return self.async_abort(reason="connection_saved")
+                return await self.async_step_init()
             try:
                 async with connection_check(self.hass, entry):
                     async with connection_phase("certificate_probe", self.pending_connection):
@@ -304,6 +381,7 @@ class DeviceOptions(config_entries.OptionsFlow):
                 selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)),
         }))
 
+    @timed_options_step("connection_certificate_open", "connection_certificate_submit")
     async def async_step_connection_certificate(self, user_input=None):
         if user_input is not None:
             if not user_input.get("confirm", False):
@@ -325,7 +403,7 @@ class DeviceOptions(config_entries.OptionsFlow):
                         self.hass.config_entries.async_schedule_reload(entry.entry_id)
             except CONNECTION_CHECK_ERRORS:
                 return self.async_abort(reason="cannot_connect")
-            return self.async_abort(reason="connection_saved")
+            return await self.async_step_init()
         return self.async_show_form(
             step_id="connection_certificate",
             description_placeholders={**self.bridge_return(), "fingerprint": self.pending_connection[CONF_FINGERPRINT]},

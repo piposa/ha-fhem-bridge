@@ -15,7 +15,7 @@ from .const import DOMAIN, PLATFORMS
 from .device_config import MIGRATED, save_devices, settings
 from .panel import COMMAND_FIELDS, async_setup_panel, resolve_device
 from .client import BridgeError
-from .runtime import CONNECTION_ERRORS, Runtime
+from .runtime import CONNECTION_ERRORS, Runtime, diagnostic_settings
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -79,7 +79,17 @@ async def async_setup_entry(hass, entry):
         from .config_flow import bridge_title
         hass.config_entries.async_update_entry(entry, title=bridge_title(entry.data))
     setup_started = monotonic()
+    # Only these connection fields affect the running client. The display name
+    # may change without interrupting the bridge.
+    connection_keys = ("host", "port", "token", "fingerprint")
+
+    def connection_settings(data):
+        return tuple(data.get(key) for key in connection_keys), diagnostic_settings(data)
+
+    loaded_connection = connection_settings(entry.data)
     runtime = Runtime(hass, entry)
+    runtime.reload_profiles = hass.data.get("fhem_bridge_reload_profiles", {}).pop(entry.entry_id, None)
+    reload_requested = hass.data.get("fhem_bridge_reload_timing", {}).pop(entry.entry_id, None)
     try:
         await runtime.start()
     except CONNECTION_ERRORS as err:
@@ -117,7 +127,14 @@ async def async_setup_entry(hass, entry):
         nonlocal reload_scheduled
         if runtime.config_status is not None:
             runtime.update_config_status(runtime.config_status)
-        if reload_scheduled or settings(changed_entry) == runtime.loaded_settings:
+        if reload_scheduled:
+            return
+        if connection_settings(changed_entry.data) != loaded_connection:
+            reload_scheduled = True
+            hass.data.setdefault("fhem_bridge_reload_timing", {})[changed_entry.entry_id] = monotonic()
+            hass.config_entries.async_schedule_reload(changed_entry.entry_id)
+            return
+        if settings(changed_entry) == runtime.loaded_settings:
             return
         if await runtime.apply_permissions():
             return
@@ -128,6 +145,10 @@ async def async_setup_entry(hass, entry):
     runtime.supervise()
     await updated(hass, entry)
     elapsed = (monotonic() - setup_started) * 1000
+    if reload_requested is not None:
+        runtime.log_setup_timing("hub_reload", (monotonic() - reload_requested) * 1000,
+                                 always_record=True, before_setup_ms=round((setup_started - reload_requested) * 1000, 3),
+                                 setup_ms=round(elapsed, 3))
     setup_log = logging.getLogger("custom_components.fhem_bridge.config_flow.diagnostics")
     (setup_log.warning if elapsed >= 3000 else setup_log.debug)(
         "Bridge %s setup completed in %.0f ms", entry.entry_id, elapsed)
@@ -150,6 +171,10 @@ async def async_unload_entry(hass, entry):
     except asyncio.CancelledError:
         _LOGGER.warning("Unloading bridge entry %s was cancelled during %s", entry_id, phase)
         raise
+    runtime = entry.runtime_data
+    if runtime.profile_epoch is not None and runtime.profiles:
+        hass.data.setdefault("fhem_bridge_reload_profiles", {})[entry_id] = (
+            runtime.profile_epoch, runtime.profiles)
     _LOGGER.debug("Bridge entry %s unload complete", entry_id)
     return True
 
@@ -159,4 +184,6 @@ async def async_remove_entry(hass, entry):
     from homeassistant.components import persistent_notification
 
     hass.data.get("fhem_bridge_import_timing", {}).pop(entry.entry_id, None)
+    hass.data.get("fhem_bridge_reload_profiles", {}).pop(entry.entry_id, None)
+    hass.data.get("fhem_bridge_reload_timing", {}).pop(entry.entry_id, None)
     persistent_notification.async_dismiss(hass, f"fhem_bridge_config_{entry.entry_id}")

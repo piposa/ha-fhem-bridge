@@ -1,11 +1,15 @@
 """Validated YAML defaults and writable, versioned device templates."""
 
 from datetime import datetime, timezone
+from copy import deepcopy
+from hashlib import sha256
+import json
 import logging
 import os
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
+from time import monotonic
 from unicodedata import normalize
 
 import voluptuous as vol
@@ -16,11 +20,15 @@ from .publication_schema import INPUT_DOMAINS, ITEM_SCHEMA, READING_MODES, SENSO
 from .profiles import thermostat_supported
 from .templates import DEVICE_LAYOUTS, Control, METER_READINGS, meter_kind
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
 DEFAULT_PATH = Path(__file__).with_name("Vorlagen") / "Default"
 _LOGGER = logging.getLogger(__name__)
 _KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,99}\Z")
 _VERSION = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)-(\d{2,})")
 MAX_FILE_SIZE = 1024 * 1024
+CACHE_SCHEMA = 1
+_BUNDLED = {}
 LAYOUT_ROLES = {"metadata", "threshold"}
 
 
@@ -107,9 +115,9 @@ def validate_document(value):
 def read_document(content):
     if len(content.encode("utf-8")) > MAX_FILE_SIZE:
         raise ValueError("Vorlagendatei ist zu groß.")
-    if any(isinstance(token, (yaml.AliasToken, yaml.AnchorToken)) for token in yaml.scan(content)):
+    if any(isinstance(token, (yaml.AliasToken, yaml.AnchorToken)) for token in yaml.scan(content, Loader=_YAML_LOADER)):
         raise ValueError("YAML-Anker und Aliase werden für Vorlagen nicht unterstützt.")
-    return yaml.safe_load(content)
+    return yaml.load(content, Loader=_YAML_LOADER)
 
 
 def parse_document(content):
@@ -167,7 +175,8 @@ def automatic_template(documents, device, profile):
     model = model_of(profile).casefold()
     # A model-named default takes precedence over a generic default with the
     # same match, including older working copies of the generic template.
-    matches = [(match[0] + (doc["origin"] == "custom", key == model), key) for key, doc in documents.items()
+    candidates = documents.candidates(profile) if isinstance(documents, TemplateDocuments) else documents.items()
+    matches = [(match[0] + (doc["origin"] == "custom", key == model), key) for key, doc in candidates
                if doc.get("automatic", doc["origin"] != "custom")
                and (match := matched_rule(doc, device, profile))]
     if not matches:
@@ -224,10 +233,31 @@ def role_controls(role):
     return [Control(**{**item, "modes": tuple(item.get("modes", ()))}) for item in role.get("controls", ())]
 
 
+class TemplateDocuments(dict):
+    """Index candidates; exact matching and ambiguity rules remain unchanged."""
+
+    def __init__(self, documents):
+        super().__init__(documents)
+        self.index = {}
+        for key, doc in self.items():
+            for rule in doc.get("match", []):
+                kind = rule.get("type", "*")
+                for model in rule.get("models") or ["*"]:
+                    self.index.setdefault((kind, model.casefold()), set()).add(key)
+                if rule.get("model_prefixes"):
+                    self.index.setdefault((kind, "*"), set()).add(key)
+
+    def candidates(self, profile):
+        model = model_of(profile).casefold()
+        keys = set().union(*(self.index.get(pair, ()) for pair in
+                             ((profile["type"], model), (profile["type"], "*"), ("*", model), ("*", "*"))))
+        return ((key, self[key]) for key in sorted(keys))
+
+
 class TemplateLibrary:
     """Keep file I/O off the event loop and catalog state scoped to one bridge."""
 
-    def __init__(self, path, defaults=DEFAULT_PATH):
+    def __init__(self, path, defaults=DEFAULT_PATH, *, cached=None):
         self.path = Path(path)
         self.default_path = defaults
         self.defaults = {}
@@ -237,10 +267,67 @@ class TemplateLibrary:
         self.blocked = set()
         self.updated = set()
         self.loaded = False
+        self.cached = self.default_path == DEFAULT_PATH if cached is None else cached
+        self.cache_path = self.path.parent / (self.path.name + ".cache.json")
+        self.release = json.loads(Path(__file__).with_name("manifest.json").read_text())["version"]
+        self.fingerprints = {}
+        self.checked_at = None
+        self.built_at = None
+        self._documents = None
 
     @property
     def documents(self):
-        return {**self.defaults, **self.files}
+        if self._documents is None:
+            self._documents = TemplateDocuments({**self.defaults, **self.files})
+        return self._documents
+
+    def _hashes(self, *, strict=True):
+        result = {}
+        for prefix, folder in (("default", self.default_path), ("working", self.path)):
+            for path in sorted([*folder.glob("*.yaml"), *folder.glob("*.yml")]):
+                if path.is_symlink() or path.stat().st_size > MAX_FILE_SIZE:
+                    if strict:
+                        raise ValueError(f"Unzulässige Vorlagendatei: {path.name}")
+                    result[prefix + "/" + path.name] = "invalid-file"
+                    continue
+                result[prefix + "/" + path.name] = sha256(path.read_bytes()).hexdigest()
+        return result
+
+    def check_cache(self):
+        current = self._hashes()
+        changed = sorted(key for key in current.keys() | self.fingerprints.keys()
+                         if current.get(key) != self.fingerprints.get(key))
+        self.checked_at = datetime.now(timezone.utc).isoformat()
+        self._save_cache()
+        return {**self.cache_status(), "changed": changed}
+
+    def cache_status(self):
+        return {"checked_at": self.checked_at, "built_at": self.built_at}
+
+    def _save_cache(self):
+        self._documents = None
+        if not self.cached or getattr(self, "_loading", False):
+            return
+        data = {"schema": CACHE_SCHEMA, "release": self.release, "defaults": self.defaults,
+                "files": self.files, "paths": {key: path.name for key, path in self.paths.items()},
+                "blocked": sorted(self.blocked), "errors": self.errors, "updated": sorted(self.updated),
+                "fingerprints": self.fingerprints, **self.cache_status()}
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = None
+        try:
+            with NamedTemporaryFile("w", encoding="utf-8", dir=self.cache_path.parent, delete=False) as file:
+                temporary = Path(file.name)
+                json.dump(data, file, ensure_ascii=False, separators=(",", ":"))
+            os.replace(temporary, self.cache_path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+    def rebuild_cache(self):
+        candidate = TemplateLibrary(self.path, self.default_path, cached=self.cached)
+        candidate.load(force=True, strict=True)
+        self.__dict__.update(candidate.__dict__)
+        return self.cache_status()
 
     @property
     def updates(self):
@@ -277,10 +364,59 @@ class TemplateLibrary:
                 self.errors[str(path)] = str(err)
         return documents, paths, blocked
 
-    def load(self):
+    def load(self, *, force=False, strict=False):
+        start = monotonic()
+        self._documents = None
+        if self.cached and not force:
+            try:
+                cache = json.loads(self.cache_path.read_text())
+                if cache["schema"] == CACHE_SCHEMA and cache["release"] == self.release:
+                    paths = cache["paths"]
+                    if any(Path(name).name != name or name in (".", "..") for name in paths.values()):
+                        raise ValueError("Invalid cached template path")
+                    self.defaults, self.files = cache["defaults"], cache["files"]
+                    if not isinstance(self.defaults, dict) or not isinstance(self.files, dict):
+                        raise ValueError("Invalid template cache")
+                    if set(self.files) != set(paths):
+                        raise ValueError("Incomplete template cache")
+                    for key, doc in {**self.defaults, **self.files}.items():
+                        if (not isinstance(doc, dict) or doc.get("key") != key
+                                or not isinstance(doc.get("name"), str) or not isinstance(doc.get("roles", {}), dict)
+                                or not isinstance(doc.get("items", []), list)):
+                            raise ValueError("Invalid cached template")
+                        version_order(doc.get("version"))
+                    self._documents = TemplateDocuments({**self.defaults, **self.files})
+                    self.paths = {key: self.path / name for key, name in paths.items()}
+                    self.blocked, self.errors = set(cache["blocked"]), cache["errors"]
+                    self.updated = set(cache.get("updated", ()))
+                    self.fingerprints = cache["fingerprints"]
+                    self.checked_at, self.built_at = cache.get("checked_at"), cache.get("built_at")
+                    self.loaded = True
+                    return {"cache_ms": round((monotonic() - start) * 1000, 3)}
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                pass
+        self._loading = True
         self.errors = {}
-        self.defaults, _, _ = self._read(self.default_path, {"default"})
+        if self.default_path == DEFAULT_PATH and not force:
+            try:
+                if self.release not in _BUNDLED:
+                    bundle = json.loads(DEFAULT_PATH.with_name("defaults.json").read_text())
+                    if bundle["schema"] != CACHE_SCHEMA or bundle["release"] != self.release:
+                        raise ValueError("Prepared template version mismatch")
+                    _BUNDLED[self.release] = bundle
+                bundle = _BUNDLED[self.release]
+                self.defaults = deepcopy(bundle["documents"])
+                self.fingerprints = {"default/" + key: value for key, value in bundle["hashes"].items()}
+            except (OSError, ValueError, KeyError, TypeError):
+                self.defaults, _, _ = self._read(self.default_path, {"default"})
+        else:
+            self.defaults, _, _ = self._read(self.default_path, {"default"})
+        defaults_loaded = monotonic()
         self.files, self.paths, self.blocked = self._read(self.path, {"working", "custom"})
+        if strict and self.errors:
+            raise ValueError("; ".join(self.errors.values()))
+        working_loaded = monotonic()
+        updates = self.updates
         for key, doc in list(self.files.items()):
             if doc["origin"] == "custom" and key in self.defaults:
                 self.errors[str(self.paths[key])] = "Schlüssel wird bereits von einer mitgelieferten Vorlage verwendet."
@@ -294,7 +430,7 @@ class TemplateLibrary:
                 try:
                     if doc["base_version"] == default["version"] and template_body(doc) != template_body(default):
                         self.write({**doc, "version": next_version(doc["version"])})
-                    elif key in self.updates:
+                    elif key in updates:
                         self.write(working_copy(default))
                         self.updated.add(key)
                 except OSError as err:
@@ -302,6 +438,25 @@ class TemplateLibrary:
         self.loaded = True
         for path, error in self.errors.items():
             _LOGGER.warning("Could not apply FHEM template %s: %s", path, error)
+
+        self._loading = False
+        if strict and self.errors:
+            raise ValueError("; ".join(self.errors.values()))
+        if self.cached:
+            if force or not self.fingerprints:
+                self.fingerprints = self._hashes(strict=strict)
+            else:
+                for path in [*self.path.glob("*.yaml"), *self.path.glob("*.yml")]:
+                    if not path.is_symlink() and path.stat().st_size <= MAX_FILE_SIZE:
+                        self.fingerprints["working/" + path.name] = sha256(path.read_bytes()).hexdigest()
+            self.built_at = datetime.now(timezone.utc).isoformat()
+            self._save_cache()
+
+        return {
+            "defaults_ms": round((defaults_loaded - start) * 1000, 3),
+            "working_files_ms": round((working_loaded - defaults_loaded) * 1000, 3),
+            "reconcile_ms": round((monotonic() - working_loaded) * 1000, 3),
+        }
 
     def write(self, doc):
         doc = validate_document(doc)
@@ -327,12 +482,16 @@ class TemplateLibrary:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
         self.files[key], self.paths[key] = doc, path
+        self.fingerprints["working/" + path.name] = sha256(raw.encode()).hexdigest()
+        self._save_cache()
 
     def remove(self, key):
         if key in self.files:
+            self.fingerprints.pop("working/" + self.paths[key].name, None)
             self.paths[key].unlink(missing_ok=True)
             del self.paths[key]
             del self.files[key]
+            self._save_cache()
 
     def ensure_copies(self, keys):
         for key in sorted((keys & self.defaults.keys()) - self.files.keys() - self.blocked):

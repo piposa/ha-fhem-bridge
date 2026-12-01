@@ -170,13 +170,20 @@ class Publications:
         self.resolved = {}
 
     async def load_library(self):
+        timings = {}
         if not self.library.loaded:
-            await self.runtime.hass.async_add_executor_job(self.library.load)
+            started = monotonic()
+            timings = await self.runtime.hass.async_add_executor_job(self.library.load)
+            timings["executor_wait_ms"] = round(max(0, (monotonic() - started) * 1000 - sum(timings.values())), 3)
         self.data["templates"] = self.library.documents
+        return timings
 
     async def load(self):
-        await self.load_library()
+        timings = await self.load_library()
+        started = monotonic()
         data = await self.store.async_load()
+        timings["stored_rules_ms"] = round((monotonic() - started) * 1000, 3)
+        started = monotonic()
         if data is None:
             self.data["legacy"] = list(self.runtime.selected)
             await self.store.async_save(self.data)
@@ -200,6 +207,9 @@ class Publications:
             if "templates" in data:
                 await self.store.async_save(stored)
             self.data = {**stored, "rules": rules, "templates": self.library.documents}
+
+        timings["migration_ms"] = round((monotonic() - started) * 1000, 3)
+        return timings
 
     def readings(self, device, profile, items):
         legacy = device in self.data["legacy"]

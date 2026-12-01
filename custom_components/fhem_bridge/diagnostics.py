@@ -16,6 +16,7 @@ def diagnostics(entry, sources=None):
             "bytes": dict(getattr(runtime.client, "bytes", {})) if runtime and runtime.client else {},
         },
         "performance": performance_snapshot(runtime.client) if runtime and runtime.client else {"enabled": False},
+        "profile_cache": getattr(runtime.client, "profile_cache_statistics", {}) if runtime and runtime.client else {},
         "devices": [
             {
                 "source": source,

@@ -3685,8 +3685,22 @@ function handleBridgeImportMenu(event) {
   if (!entryId || !step.step_id?.startsWith("init_") || !menu.hass?.user?.is_admin) return;
   const rows = Array.from(menu.shadowRoot?.querySelectorAll(rowSelector) ?? []);
   const options = step.menu_options;
-  if (!Array.isArray(options) || step.sort || rows.length !== options.length) return;
-  const mode = options[rows.indexOf(item)];
+  if (!Array.isArray(options) || step.sort) return;
+  if (rows.length !== options.length) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    return;
+  }
+  const mode = item.step ?? options[rows.indexOf(item)];
+  const panelUrl = mode === "fhem_configuration" ? step.description_placeholders.config_url :
+    mode === "manage_templates" ? step.description_placeholders.template_url : null;
+  if (panelUrl) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    path.find((node) => node.localName === "dialog-data-entry-flow")?.closeDialog?.();
+    window.location.assign(panelUrl);
+    return;
+  }
   if (mode !== "add_devices" && mode !== "group") return;
 
   // Older HA frontends render ha-list-item without a step property.
