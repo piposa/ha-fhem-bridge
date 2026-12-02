@@ -24,7 +24,7 @@ use Time::HiRes qw(gettimeofday clock_gettime CLOCK_MONOTONIC);
 our ($readingFnAttributes, @structChangeHist, %defs, %attr, %modules, %selectlist, %logInform, $init_done, $unicodeEncoding);
 
 use constant {
-    HAB_MODULE_VERSION => '0.9.48',
+    HAB_MODULE_VERSION => '0.9.49',
     HAB_FRAME_LIMIT => 65536,
     HAB_QUEUE_LIMIT => 262144,
     HAB_IO_BUDGET   => 8192,
@@ -57,6 +57,8 @@ sub HABridge_Initialize {
     my ($module) = @_;
     $module->{DefFn} = 'HABridge_Define';
     $module->{UndefFn} = 'HABridge_Undef';
+    $module->{DeleteFn} = 'HABridge_Delete';
+    $module->{SetFn} = 'HABridge_Set';
     $module->{NotifyFn} = 'HABridge_Notify';
     $module->{AttrFn} = 'HABridge_Attr';
     $module->{GetFn} = 'HABridge_Get';
@@ -91,37 +93,131 @@ sub HABridge_Initialize {
     }
 }
 
+sub HABridge_SecretKey {
+    return 'HABridge_secret_' . (0 + $_[0]);
+}
+
+sub HABridge_SecretVerifier {
+    my ($value) = @_;
+    return defined($value) && !ref($value) && $value =~ /\Av1:[a-f0-9]{32}:[a-f0-9]{64}\z/;
+}
+
+sub HABridge_NewSecretVerifier {
+    my ($secret) = @_;
+    # Never substitute predictable randomness if the OS entropy source fails.
+    open my $random, '<:raw', '/dev/urandom' or return;
+    my $salt = '';
+    while (length($salt) < 16) {
+        my $read = read($random, my $part, 16 - length($salt));
+        return unless defined($read) && $read > 0;
+        $salt .= $part;
+    }
+    close $random;
+    $salt = unpack('H*', $salt);
+    return 'v1:' . $salt . ':' . sha256_hex("HABridge-secret-v1\0$salt\0$secret");
+}
+
+sub HABridge_CheckSecret {
+    my ($state, $secret) = @_;
+    return 0 unless HABridge_Token($secret);
+    if (HABridge_SecretVerifier($state->{secret_verifier})) {
+        my (undef, $salt, $expected) = split ':', $state->{secret_verifier};
+        my $actual = sha256_hex("HABridge-secret-v1\0$salt\0$secret");
+        return ($actual ^. $expected) !~ /[^\x00]/;
+    }
+    # A module reload retains the old runtime. Keep it working until the user
+    # explicitly stores the secret; do not migrate or rewrite configuration.
+    return defined($state->{token}) && length($secret) == length($state->{token}) &&
+        ($secret ^. $state->{token}) !~ /[^\x00]/;
+}
+
+sub HABridge_Set {
+    my ($bridge, undef, $command, @args) = @_;
+    return 'Unknown argument, choose one of secret'
+        unless defined($command) && $command eq 'secret';
+    return 'Secret must contain 32 to 128 ASCII letters, digits, underscores or hyphens'
+        unless @args == 1 && $args[0] =~ /\A[A-Za-z0-9_-]{32,128}\z/;
+    my $state = $bridge->{helper}{hab} or return 'HABridge is not initialized';
+    my $verifier = HABridge_NewSecretVerifier($args[0]);
+    return 'HABridge: could not generate secret salt' unless defined($verifier);
+    my $error = setKeyValue(HABridge_SecretKey($state->{port}), $verifier);
+    return 'HABridge: could not save secret; previous configuration retained' if defined($error);
+    my $definition_changed = ($bridge->{DEF} // '') ne "$state->{ha_ip} $state->{port}";
+    $state->{secret_verifier} = $verifier;
+    delete $state->{token};
+    $bridge->{DEF} = "$state->{ha_ip} $state->{port}";
+    delete $bridge->{OLDDEF};
+    readingsSingleUpdate($bridge, 'secretConfigured', 'yes', 1);
+    HABridge_Close($state->{client}, 'Bridge secret changed', 1) if $state->{client};
+    if ($definition_changed && $init_done) {
+        addStructChange('modify', $bridge->{NAME}, "$bridge->{NAME} $bridge->{DEF}");
+        DoTrigger('global', "MODIFIED $bridge->{NAME}", 1);
+    }
+    return undef;
+}
+
+sub HABridge_Delete {
+    my ($bridge) = @_;
+    # FHEM calls UndefFn first, so the runtime is already gone here. UndefFn
+    # itself must keep credentials for rereadcfg and module redefinition.
+    my (undef, $port) = split ' ', $bridge->{DEF} // '';
+    return 'HABridge: invalid secret store reference' unless defined($port) && $port =~ /\A\d{1,5}\z/;
+    return defined(setKeyValue(HABridge_SecretKey($port), undef))
+        ? 'HABridge: could not remove stored secret' : undef;
+}
+
 sub HABridge_Define {
     my ($bridge, $definition) = @_;
     $bridge->{MODULE_VERSION} = HAB_MODULE_VERSION;
-    my (undef, undef, $ha_ip, $port, $token, @extra) = split ' ', $definition;
-    return 'Usage: define <name> HABridge <HA-IPv4> <port> <secret>'
+    my (undef, undef, $ha_ip, $port, @extra) = split ' ', $definition;
+    return 'Usage: define <name> HABridge <HA-IPv4> <port>; then set <name> secret <secret>'
         unless defined($ha_ip) && inet_pton(AF_INET, $ha_ip) &&
         defined($port) && $port =~ /\A[0-9]{1,5}\z/ && $port >= 1024 && $port <= 65535 &&
-        defined($token) && $token =~ /\A[A-Za-z0-9_-]{32,128}\z/ && !@extra;
+        !@extra;
+    $port = 0 + $port;
+
+    for my $other (values %defs) {
+        next if $other == $bridge || ($other->{TYPE} // '') ne 'HABridge';
+        my (undef, $other_port) = split ' ', $other->{DEF} // '';
+        return 'HABridge: port already assigned to another bridge'
+            if defined($other_port) && $other_port =~ /\A\d{1,5}\z/ && $other_port == $port;
+    }
+    my $instance_id = getUniqueId();
+    return 'HABridge: no stable FHEM instance ID available' unless HABridge_Token($instance_id);
+    my ($store_error, $verifier) = getKeyValue(HABridge_SecretKey($port));
+    return 'HABridge: could not read secret store' if defined($store_error);
+    return 'HABridge: invalid stored secret verifier' if defined($verifier) && !HABridge_SecretVerifier($verifier);
 
     my $old = $bridge->{helper}{hab};
+    my $moving = $old && $old->{port} != $port && HABridge_SecretVerifier($old->{secret_verifier});
+    $verifier = $old->{secret_verifier} if $moving;
     if ($old && $old->{port} == $port) {
         HABridge_Close($old->{client}) if $old->{client};
-        @$old{qw(ha_ip token)} = ($ha_ip, $token);
+        @$old{qw(ha_ip secret_verifier)} = ($ha_ip, $verifier);
+        delete $old->{token};
+        $bridge->{DEF} = "$ha_ip $port";
+        readingsSingleUpdate($bridge, 'secretConfigured', defined($verifier) ? 'yes' : 'no', 1);
         return undef;
     }
 
     # Disk access and key generation happen at definition time, outside socket callbacks.
     my ($tls, $fingerprint) = eval { HABridge_TlsIdentity($port) };
     return 'HABridge: could not prepare the local TLS certificate' unless $tls;
-    my $instance_id = getUniqueId();
-    return 'HABridge: no stable FHEM instance ID available' unless HABridge_Token($instance_id);
     my $server_id = sha256_hex("HABridge:$instance_id");
 
     my $disabled = AttrVal($bridge->{NAME}, 'disable', 0) eq '1';
     my $listener = $disabled ? undef : HABridge_Listen($port);
     return "HABridge: cannot bind TLS port $port: $!" unless $disabled || $listener;
 
+    if ($moving && defined(setKeyValue(HABridge_SecretKey($port), $verifier))) {
+        close $listener if $listener;
+        return 'HABridge: could not move stored secret; previous configuration retained';
+    }
+
     HABridge_Undef($bridge) if $old;
     my $key = "HABridge:" . refaddr($bridge) . ":listener";
     my $state = $bridge->{helper}{hab} = {
-        tls => $tls, ha_ip => $ha_ip, token => $token, server_id => $server_id,
+        tls => $tls, ha_ip => $ha_ip, secret_verifier => $verifier, server_id => $server_id,
         revision => 1, stream_number => 0, disabled => $disabled,
         epoch => sprintf('%d:%.6f', $$, scalar gettimeofday()),
         diagnostics => AttrVal($bridge->{NAME}, 'bridgeDiagnostics', 0) || AttrVal($bridge->{NAME}, 'bridgeDiagnosticLog', 'off') ne 'off',
@@ -129,6 +225,11 @@ sub HABridge_Define {
         listener_key => $key, port => $port,
     };
     HABridge_RegisterListener($bridge, $state, $listener) if $listener;
+    $bridge->{DEF} = "$ha_ip $port";
+    readingsSingleUpdate($bridge, 'secretConfigured', defined($verifier) ? 'yes' : 'no', 1);
+    if ($moving && defined(setKeyValue(HABridge_SecretKey($old->{port}), undef))) {
+        Log3($bridge->{NAME}, 2, 'HABridge: old port secret verifier could not be removed');
+    }
     $bridge->{TLS_FINGERPRINT} = $fingerprint;
     HABridge_TransportStatus($bridge, $disabled);
     HABridge_DiagnosticTimer($bridge, AttrVal($bridge->{NAME}, 'memoryDiagnostics', 0));
@@ -1291,8 +1392,7 @@ sub HABridge_Request {
     my $op = $request->{op};
     if (!$client->{authenticated}) {
         return HABridge_Close($client, 'Home Assistant authentication failed', 1) unless $op eq 'hello' &&
-            HABridge_Token($request->{token}) && length($request->{token}) == length($state->{token}) &&
-            ($request->{token} ^. $state->{token}) !~ /[^\x00]/;
+            HABridge_CheckSecret($state, $request->{token});
         return HABridge_Error($client, $request, 'unsupported_version')
             unless HABridge_Number($request->{version}) && $request->{version} eq '1';
         $client->{authenticated} = 1;
@@ -2131,6 +2231,8 @@ sub HABridge_Log {
     return unless defined $value;
     my $token = $state->{token};
     $value =~ s/\Q$token\E/[redacted]/g if defined($token) && length($token);
+    $value =~ s/([A-Za-z0-9_-]{32,128})/HABridge_CheckSecret($state, $1) ? '[redacted]' : $1/ge
+        if HABridge_SecretVerifier($state->{secret_verifier});
     $value =~ s/((?:password|passwd|token|secret|api[_-]?key)\s*[=:]\s*)\S+/${1}[redacted]/ig;
     $client->{log_count}++;
     HABridge_Queue($client, {type => 'log', device => $subscription->{id}, message => $value});
@@ -2323,18 +2425,20 @@ if (!caller && ($ARGV[0] // '') eq '--diagnostic-writer') {
   <a id="HABridge-define"></a>
   <b>Define</b>
   <ul>
-    <code>define &lt;name&gt; HABridge &lt;HA-IPv4&gt; &lt;port&gt; &lt;secret&gt;</code><br><br>
+    <code>define &lt;name&gt; HABridge &lt;HA-IPv4&gt; &lt;port&gt;</code><br><br>
     <ul>
       <li>HA-IPv4: allowed IPv4 source address of Home Assistant.</li>
       <li>port: unused TCP port from 1024 to 65535 on the FHEM host.
         The default suggested in HA is 19091.</li>
       <li>secret: 32 to 128 ASCII letters, digits, underscores or hyphens.
         Generate a separate secret in a terminal with
-        <code>openssl rand -hex 32</code>. The secret is stored in the definition
-        and saved FHEM configuration.</li>
+        <code>openssl rand -hex 32</code>, then use <code>set &lt;name&gt; secret &lt;secret&gt;</code>.
+        Only a salted SHA-256 verifier is stored through FHEM setKeyValue,
+        separately from DEF and the configuration. Back up the FHEM key store.</li>
     </ul><br>
     Example:<br>
-    <code>define HA_Bridge HABridge 192.0.2.10 19091 &lt;generated-secret&gt;</code><br><br>
+    <code>define HA_Bridge HABridge 192.0.2.10 19091</code><br>
+    <code>set HA_Bridge secret &lt;generated-secret&gt;</code><br><br>
     The first definition creates a local certificate and private key in
     <code>.habridge-&lt;port&gt;.pem</code> under global modpath, with permissions
     0600. Keep this file confidential and preserve it to retain the certificate.
@@ -2349,8 +2453,13 @@ if (!caller && ($ARGV[0] // '') eq '--diagnostic-writer') {
   </ul><br>
   <a id="HABridge-set"></a>
   <b>Set</b>
-  <ul>No module-specific Set commands. Home Assistant reconnects automatically
-    after a connection loss. Device control is performed through the HA integration.</ul><br>
+  <ul><li><code>set &lt;name&gt; secret &lt;secret&gt;</code>: store or replace the secret.
+    The active connection is closed; HA reconnects with the configured secret.
+    For an old definition, explicitly set the existing secret after module reload,
+    then use <code>save</code> before restarting FHEM. DEF is cleaned only after
+    successful storage. Older backups and command histories may retain plaintext.
+    <code>secretConfigured</code> reports yes/no. Renaming retains the verifier;
+    port changes move it; deleting the bridge removes it.</li></ul><br>
   <a id="HABridge-get"></a>
   <b>Get</b>
   <ul>
@@ -2447,18 +2556,21 @@ if (!caller && ($ARGV[0] // '') eq '--diagnostic-writer') {
   <a id="HABridge-define"></a>
   <b>Define</b>
   <ul>
-    <code>define &lt;name&gt; HABridge &lt;HA-IPv4&gt; &lt;port&gt; &lt;secret&gt;</code><br><br>
+    <code>define &lt;name&gt; HABridge &lt;HA-IPv4&gt; &lt;port&gt;</code><br><br>
     <ul>
       <li>HA-IPv4: erlaubte IPv4-Quelladresse von Home Assistant.</li>
       <li>port: freier TCP-Port von 1024 bis 65535 auf dem FHEM-Host.
         In HA wird 19091 vorgeschlagen.</li>
       <li>secret: 32 bis 128 ASCII-Buchstaben, Ziffern, Unterstriche oder
         Bindestriche. Ein eigenes Secret im Terminal mit
-        <code>openssl rand -hex 32</code> erzeugen. Es steht in der Definition
-        und in der gespeicherten FHEM-Konfiguration.</li>
+        <code>openssl rand -hex 32</code> erzeugen und mit
+        <code>set &lt;name&gt; secret &lt;secret&gt;</code> setzen. FHEMs Schlüsselspeicher
+        speichert nur einen gesalzenen SHA-256-Prüfhash, getrennt von DEF und
+        Konfiguration. Den FHEM-Schlüsselspeicher mitsichern.</li>
     </ul><br>
     Beispiel:<br>
-    <code>define HA_Bridge HABridge 192.0.2.10 19091 &lt;erzeugtes-secret&gt;</code><br><br>
+    <code>define HA_Bridge HABridge 192.0.2.10 19091</code><br>
+    <code>set HA_Bridge secret &lt;erzeugtes-secret&gt;</code><br><br>
     Beim ersten Define entstehen Zertifikat und privater Schl&uuml;ssel in
     <code>.habridge-&lt;port&gt;.pem</code> unter global modpath, mit Dateirechten
     0600. Datei vertraulich behandeln und erhalten, damit das Zertifikat
@@ -2474,9 +2586,14 @@ if (!caller && ($ARGV[0] // '') eq '--diagnostic-writer') {
   </ul><br>
   <a id="HABridge-set"></a>
   <b>Set</b>
-  <ul>Keine modulspezifischen Set-Befehle. HA verbindet sich nach einem
-    Verbindungsabbruch automatisch erneut. Ger&auml;te werden &uuml;ber die
-    HA-Integration bedient.</ul><br>
+  <ul><li><code>set &lt;name&gt; secret &lt;secret&gt;</code>: Secret speichern oder ersetzen.
+    Die aktive Verbindung wird geschlossen; HA verbindet sich mit seinem
+    eingestellten Secret erneut. Bei einer alten Definition nach dem Modulladen
+    das bisherige Secret explizit setzen und vor einem FHEM-Neustart
+    <code>save</code> ausführen. DEF wird erst nach erfolgreichem Speichern bereinigt.
+    Alte Sicherungen und Befehlshistorien können Klartext enthalten.
+    <code>secretConfigured</code> zeigt yes/no. Umbenennen erhält den Prüfhash,
+    ein Portwechsel übernimmt ihn, Löschen der Bridge entfernt ihn.</li></ul><br>
   <a id="HABridge-get"></a>
   <b>Get</b>
   <ul>

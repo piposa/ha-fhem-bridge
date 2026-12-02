@@ -9,23 +9,21 @@
 | Bestandteil | Stand |
 | --- | --- |
 | HA-Integration | **0.9.81 · Vorabversion** |
-| FHEM-Modul HABridge | **0.9.48** |
+| FHEM-Modul HABridge | **0.9.49** |
 | Home Assistant | **2026.11 oder neuer** |
 | Verbindung | Lokales TCP mit TLS und gemeinsamem Secret |
 
-## Neu in 0.9.81
+## Versionshistorie
 
-- Dauerhaft gespeicherte Geräteprofile, die FHEM vor der Wiederverwendung prüft.
-  HABridge 0.9.48 bündelt diese Prüfungen in Sammelanfragen.
-- Vorbereitete Standardvorlagen, gemeinsame Vorlagengrundlage für mehrere Hubs
-  und ein Typ-/Modellindex für die Gerätezuordnung.
-- Manuelle Vorlagenprüfung und Cache-Neuaufbau unter **Konfigurieren → Vorlagencache**.
-- Der Zugriff auf die Versionsdatei beim Cache-Laden läuft außerhalb des
-  HA-Hauptthreads. Das behebt die Blocking-Warnung beim Start in 0.9.80.
-
-Der Cache beschleunigt den Start. Beim Neuladen bleiben Verbindungsaufbau,
-Profilprüfung, Reading-Abonnements und aktuelle Snapshots erforderlich.
-Ein sofortiger Neustart des Hubs wird dadurch nicht zugesichert.
+- **HABridge 0.9.49:** Secret separat setzen; FHEM speichert einen gesalzenen
+  Prüfhash außerhalb von `DEF`. Bei vorhandenen Definitionen nach dem Modulladen
+  das bisherige Secret mit `set HA_Bridge secret <Secret>` erneut setzen und
+  anschließend `save` ausführen, bevor FHEM neu gestartet wird.
+- **HA 0.9.81:** Die Versionsdatei des Vorlagencaches wird außerhalb des
+  HA-Hauptthreads gelesen.
+- **HA 0.9.80 / HABridge 0.9.48:** Dauerhafter Profilcache mit gebündelten
+  Gültigkeitsprüfungen, vorbereitete Standardvorlagen, gemeinsame Vorlagengrundlage
+  für mehrere Hubs, Typ-/Modellindex und manuelle Vorlagenprüfung.
 
 ## Inhalt
 
@@ -39,7 +37,6 @@ Ein sofortiger Neustart des Hubs wird dadurch nicht zugesichert.
 - [Geräte bedienen und Attribute bearbeiten](#geräte-bedienen-und-attribute-bearbeiten)
 - [Automationen](#automationen)
 - [Vorlagen](#vorlagen)
-- [Startcache und manuelle Vorlagenprüfung](#startcache-und-manuelle-vorlagenprüfung)
 - [Updates und Vorabversionen](#updates-und-vorabversionen)
 - [Status und Diagnose](#status-und-diagnose)
 - [Grenzen](#grenzen)
@@ -143,10 +140,12 @@ Das erzeugt 64 Hexadezimalzeichen. Dasselbe Secret auf beiden Seiten eintragen; 
 
 ### 2. HABridge in FHEM definieren
 
-In FHEMWEB:
+Die folgenden Befehle einzeln in FHEMWEB ausführen:
 
 ```text
-define HA_Bridge HABridge <HA-IPv4> 19091 <Secret>
+define HA_Bridge HABridge <HA-IPv4> 19091
+set HA_Bridge secret <Secret>
+save
 ```
 
 | Parameter | Bedeutung |
@@ -157,7 +156,7 @@ define HA_Bridge HABridge <HA-IPv4> 19091 <Secret>
 | `19091` | Freier TCP-Port auf dem FHEM-Rechner; möglich sind 1024 bis 65535 |
 | `<Secret>` | 32 bis 128 ASCII-Buchstaben, Ziffern, Unterstriche oder Bindestriche |
 
-Beim ersten Define erzeugt FHEM ein lokales TLS-Zertifikat samt privatem Schlüssel. Die Datei `.habridge-<Port>.pem` liegt unter `global modpath` und muss vertraulich behandelt werden. Das Secret steht in der Definition und nach `save` auch in der gespeicherten FHEM-Konfiguration.
+Beim ersten Define erzeugt FHEM ein lokales TLS-Zertifikat samt privatem Schlüssel. Die Datei `.habridge-<Port>.pem` liegt unter `global modpath` und muss vertraulich behandelt werden. Das Secret wird separat mit `set HA_Bridge secret <Secret>` gesetzt. FHEM speichert nur einen zufällig gesalzenen SHA-256-Prüfhash im Schlüsselspeicher; `DEF` und die aktuelle Konfigurationsdatei enthalten das Secret nicht. `secretConfigured` zeigt `yes` oder `no`. Den FHEM-Schlüsselspeicher (`FHEM/FhemUtils/uniqueID`, das über `keyFileName` konfigurierte Ziel beziehungsweise configDB) mitsichern.
 
 ### 3. Hub in HA hinzufügen
 
@@ -261,6 +260,10 @@ Bei DLPIO8Voltage mit echten Spannungs- oder Stromwerten die Temperaturvorlage b
 
 Mitgelieferte Standards liegen unter `custom_components/fhem_bridge/Vorlagen/Default/`. Arbeitskopien und eigene Vorlagen liegen je Bridge im HA-Konfigurationsverzeichnis unter `fhem_bridge/Vorlagen/<Bridge-Eintrag>/`. Angepasste Arbeitskopien werden durch einen neuen Standard nicht ungeprüft ersetzt; verfügbare Standardupdates werden zur Prüfung angezeigt.
 
+Unter **Konfigurieren → Vorlagencache** prüft **Vorlagen auf Änderungen prüfen** die Dateien, ohne Änderungen zu übernehmen. **Vorlagencache neu aufbauen** übernimmt gültige Dateiänderungen; bei Fehlern bleibt der bisherige Cache erhalten. Änderungen in der Vorlagenverwaltung aktualisieren den Cache automatisch.
+
+Vorbereitete Standardvorlagen und gespeicherte Geräteprofile beschleunigen den Start. FHEM prüft die Profile vor der Wiederverwendung; Verbindungsaufbau, Reading-Abonnements und aktuelle Snapshots bleiben beim Neuladen erforderlich.
+
 ## Updates und Vorabversionen
 
 ### Home Assistant
@@ -289,7 +292,7 @@ Die geladene Version steht unter `MODULE_VERSION` in `list HA_Bridge`. Eine rein
 
 ## Status und Diagnose
 
-In FHEM zeigt `state` **online**, **offline**, **error** oder **disabled**. `statusReason` erklärt den Zustand. Weitere Readings nennen die letzte Verbindung, Trennung und den zuletzt gespeicherten Fehler. Ein alter Fehler bedeutet nicht automatisch, dass die aktuelle Verbindung getrennt ist. HA stellt eigene Bridge-Status- und Diagnoseentitäten bereit.
+In FHEM zeigt `state` **online**, **offline**, **error** oder **disabled**. `statusReason` erklärt den Zustand. Weitere Readings nennen die letzte Verbindung, Trennung und den zuletzt gespeicherten Fehler. Ein gespeicherter Fehler bedeutet nicht automatisch, dass die aktuelle Verbindung getrennt ist. HA stellt eigene Bridge-Status- und Diagnoseentitäten bereit.
 
 | Zweck | Aktivieren | Abschalten |
 | --- | --- | --- |
@@ -300,7 +303,7 @@ In FHEM zeigt `state` **online**, **offline**, **error** oder **disabled**. `sta
 | HA-Anfrage-Timeouts | Logger `custom_components.fhem_bridge.client` auf `debug` | Logger auf `warning` für kurze Timeoutmeldungen; `critical` schaltet diese Meldungen ab |
 | HA-Einrichtungsdiagnose | Logger `custom_components.fhem_bridge.config_flow.diagnostics` auf `debug` | Logger auf `critical`; `warning` zeigt nur langsame Phasen |
 
-Die HA-Logger lassen sich mit der Aktion `logger.set_level` einstellen. Einrichtungsdiagnose und normale Verbindungsfehler sind getrennte Logger. Die neuen Einrichtungsdiagnosen protokollieren keine Secrets. FHEM-Speicherwerte beziehen sich auf Bridge-Puffer und Datenstrukturen, nicht auf den gesamten Prozess oder Container. `Devel::Size` ergänzt optional die Perl-Strukturschätzung.
+Die HA-Logger lassen sich mit der Aktion `logger.set_level` einstellen. Einrichtungsdiagnose und normale Verbindungsfehler sind getrennte Logger. Die Einrichtungsdiagnosen protokollieren keine Secrets. FHEM-Speicherwerte beziehen sich auf Bridge-Puffer und Datenstrukturen, nicht auf den gesamten Prozess oder Container. `Devel::Size` ergänzt optional die Perl-Strukturschätzung.
 
 Für Latenzen liefert `get HA_Bridge latency` Min/Max/Durchschnitt und den Messzeitraum.
 `bridgeDiagnosticLog slow` beziehungsweise `bridgeDiagnosticLog all` aktiviert die lokale
