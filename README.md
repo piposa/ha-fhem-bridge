@@ -8,10 +8,24 @@
 
 | Bestandteil | Stand |
 | --- | --- |
-| HA-Integration | **0.9.80 · Vorabversion** |
+| HA-Integration | **0.9.81 · Vorabversion** |
 | FHEM-Modul HABridge | **0.9.48** |
 | Home Assistant | **2026.11 oder neuer** |
 | Verbindung | Lokales TCP mit TLS und gemeinsamem Secret |
+
+## Neu in 0.9.81
+
+- Dauerhaft gespeicherte Geräteprofile, die FHEM vor der Wiederverwendung prüft.
+  HABridge 0.9.48 bündelt diese Prüfungen in Sammelanfragen.
+- Vorbereitete Standardvorlagen, gemeinsame Vorlagengrundlage für mehrere Hubs
+  und ein Typ-/Modellindex für die Gerätezuordnung.
+- Manuelle Vorlagenprüfung und Cache-Neuaufbau unter **Konfigurieren → Vorlagencache**.
+- Der Zugriff auf die Versionsdatei beim Cache-Laden läuft außerhalb des
+  HA-Hauptthreads. Das behebt die Blocking-Warnung beim Start in 0.9.80.
+
+Der Cache beschleunigt den Start. Beim Neuladen bleiben Verbindungsaufbau,
+Profilprüfung, Reading-Abonnements und aktuelle Snapshots erforderlich.
+Ein sofortiger Neustart des Hubs wird dadurch nicht zugesichert.
 
 ## Inhalt
 
@@ -25,6 +39,7 @@
 - [Geräte bedienen und Attribute bearbeiten](#geräte-bedienen-und-attribute-bearbeiten)
 - [Automationen](#automationen)
 - [Vorlagen](#vorlagen)
+- [Startcache und manuelle Vorlagenprüfung](#startcache-und-manuelle-vorlagenprüfung)
 - [Updates und Vorabversionen](#updates-und-vorabversionen)
 - [Status und Diagnose](#status-und-diagnose)
 - [Grenzen](#grenzen)

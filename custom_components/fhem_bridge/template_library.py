@@ -269,11 +269,18 @@ class TemplateLibrary:
         self.loaded = False
         self.cached = self.default_path == DEFAULT_PATH if cached is None else cached
         self.cache_path = self.path.parent / (self.path.name + ".cache.json")
-        self.release = json.loads(Path(__file__).with_name("manifest.json").read_text())["version"]
+        self._release = None
         self.fingerprints = {}
         self.checked_at = None
         self.built_at = None
         self._documents = None
+
+    @property
+    def release(self):
+        """Resolve the cache version during file operations in the executor."""
+        if self._release is None:
+            self._release = json.loads(Path(__file__).with_name("manifest.json").read_text())["version"]
+        return self._release
 
     @property
     def documents(self):
